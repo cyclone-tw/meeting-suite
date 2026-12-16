@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { icloudInboxDir, icloudInboxName, mergeProfile, remoteHost, remoteToolDirShell, userProfilePath } from "../lib/asr-profile.mjs";
+import { icloudInboxDir, icloudInboxName, mergeProfile, remoteHost, remoteToolDirShell, studioPort, userProfilePath } from "../lib/asr-profile.mjs";
 
 const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -30,10 +30,10 @@ test("a script reads the user file and the user's values win over the repo defau
   const file = path.join(dir, "asr-profile.json");
   fs.writeFileSync(file, JSON.stringify({ language: "en", icloud_inbox: "Inbox", vocabulary: { "Cloud Code": "Claude Code" } }));
   const script = `const m = await import(process.argv[1]); const { profile, user_file } = m.loadAsrProfile();
-    console.log(JSON.stringify({ language: profile.language, model: profile.mlx_model, inbox: profile.icloud_inbox, vocab: profile.vocabulary, user_file }));`;
+    console.log(JSON.stringify({ language: profile.language, inbox: profile.icloud_inbox, vocab: profile.vocabulary, user_file }));`;
   const run = (env) => JSON.parse(spawnSync(process.execPath, ["--input-type=module", "-e", script, path.join(TOOL_ROOT, "lib", "asr-profile.mjs")], { encoding: "utf8", env: { ...process.env, ...env } }).stdout);
   const mine = run({ CYCLONE_ASR_PROFILE_USER: file });
-  assert.deepEqual(mine, { language: "en", model: "mlx-community/whisper-large-v3-mlx", inbox: "Inbox", vocab: { "Cloud Code": "Claude Code" }, user_file: file });
+  assert.deepEqual(mine, { language: "en", inbox: "Inbox", vocab: { "Cloud Code": "Claude Code" }, user_file: file });
   const none = run({ CYCLONE_ASR_PROFILE_USER: "" });
   assert.deepEqual([none.language, none.inbox, none.vocab, none.user_file], ["auto", undefined, {}, ""], "沒有使用者設定就是通用預設");
   fs.writeFileSync(file, "{ broken");
@@ -59,3 +59,11 @@ test("the remote Mac runs the tool from the same place relative to its home", ()
   assert.equal(remoteToolDirShell({}, { home: "/Users/a", root: "/opt/rt" }), "'/opt/rt'", "不在家目錄底下就用完整路徑");
   assert.equal(remoteToolDirShell({ CYCLONE_TRANSCRIBE_REMOTE_TOOL_DIR: "/srv/it's" }, {}), `'/srv/it'\\''s'`);
 });
+
+test("the studio port: CYCLONE_STUDIO_PORT, then this Mac's studio_port, then 8766; a bad studio_port is not used", () => {
+  assert.equal(studioPort({}, {}), 8766);
+  assert.equal(studioPort({}, { studio_port: 8768 }), 8768, "另一台設 8768，從這台開 SSH 通道不會和自己的 8766 撞");
+  assert.equal(studioPort({ CYCLONE_STUDIO_PORT: "9000" }, { studio_port: 8768 }), 9000, "環境變數優先");
+  for (const bad of [80, "8768", 70000, 8768.5, null]) assert.equal(studioPort({}, { studio_port: bad }), 8766, String(bad));
+});
+

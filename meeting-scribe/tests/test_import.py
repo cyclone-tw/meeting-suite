@@ -1,4 +1,4 @@
-"""匯入錄好的檔案（#90）：上傳 → ffmpeg 轉 m4a 進暫存 → 本機 Whisper 或 Soniox 非即時轉錄，事件走 /api/local/events。"""
+"""匯入錄好的檔案（#90）：上傳 → ffmpeg 轉 m4a 進暫存 → 本機 Cohere 或 Soniox 非即時轉錄，事件走 /api/local/events。"""
 import http.client
 import json
 import math
@@ -78,7 +78,7 @@ class ImportBase(unittest.TestCase):
             mock.patch.object(server.Handler, "hf_hub", make_hub(Path(self.tmp.name) / "hf")),
             mock.patch.object(server.Handler, "api_key", KEY),
             mock.patch.object(server.Handler, "drafts", self.drafts),
-            mock.patch.object(server, "asr_python", lambda: Path(sys.executable)),
+            mock.patch.object(server, "asr_python", lambda engine="cohere": Path(sys.executable)),
             mock.patch.object(server, "SONIOX_API", self.soniox.url),
             mock.patch.object(server, "SONIOX_POLL_S", 0.05),
             mock.patch.dict(server.IMPORTS, {}, clear=True),
@@ -137,8 +137,8 @@ class ImportBase(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_FFMPEG, "沒有 ffmpeg")
 class ImportHttpTest(ImportBase):
-    def test_whisper_import_streams_tokens_and_keeps_audio(self):
-        self.assertEqual(self.start("whisper")[0], 200)
+    def test_local_import_streams_tokens_and_keeps_audio(self):
+        self.assertEqual(self.start("cohere")[0], 200)
         self.assertEqual(self.req(f"/api/import/file?meeting={MID}", raw=wav_bytes(14)), (200, {"ok": True}))
         events = self.events()
         kinds = [e["type"] for e in events]
@@ -149,13 +149,21 @@ class ImportHttpTest(ImportBase):
         self.assertEqual(stages[0], "convert")
         self.assertIn(next(e for e in events if e["type"] == "import")["total_ms"] // 1000, (13, 14))
         texts = " ".join(t["text"] for e in events if e["type"] == "tokens" for t in e["tokens"])
-        self.assertIn("資源教室、IEP", texts, "專有名詞當 Whisper 提示詞")
+        self.assertIn("資源教室、IEP", texts, "專有名詞照 worker 協定傳過去（Cohere 不讀）")
         starts = [t["start"] for e in events if e["type"] == "tokens" for t in e["tokens"]]
         self.assertEqual(starts, sorted(starts))
         self.assert_audio_saved()
         self.assertEqual(self.req(f"/api/import/status?meeting={MID}")[1]["running"], False)
 
-    def test_whisper_feed_waits_for_recognition(self):
+    def test_cohere_import_uses_cohere_engine(self):
+        self.assertEqual(self.start("cohere")[0], 200)
+        self.assertEqual(self.req(f"/api/import/file?meeting={MID}", raw=wav_bytes(8)), (200, {"ok": True}))
+        events = self.events()
+        self.assertEqual(events[-1]["type"], "done")
+        texts = " ".join(t["text"] for e in events if e["type"] == "tokens" for t in e["tokens"])
+        self.assertIn("models--CohereLabs--cohere-transcribe-2.0-nano", texts)
+
+    def test_local_feed_waits_for_recognition(self):
         # 辨識慢的時候不會一口氣把整個檔塞進記憶體：最多先塞 IMPORT_FEED_AHEAD_S 秒（再加一次讀的 1 秒）；
         # 設得比一段辨識還短也不會卡死（自動放寬到 MAX_WINDOW_MS＋2 秒）
         peak = [0]
@@ -167,7 +175,7 @@ class ImportHttpTest(ImportBase):
 
         self.asr_hub.factory = lambda mid: Watched(mid, worker=self.worker)
         with mock.patch.object(server, "IMPORT_FEED_AHEAD_S", 2), mock.patch.dict(os.environ, {"FAKE_ASR": "slow"}):
-            self.start("whisper")
+            self.start("cohere")
             self.req(f"/api/import/file?meeting={MID}", raw=wav_bytes(45))
             self.assertEqual(self.events(timeout=60)[-1]["type"], "done")
         limit = (server.MAX_WINDOW_MS + 3000) * server.SAMPLE_RATE // 1000
@@ -202,7 +210,7 @@ class ImportHttpTest(ImportBase):
         live = Path(self.tmp.name) / "live.webm"
         subprocess.run([server.media_tool("ffmpeg"), "-loglevel", "error", "-y", "-i", str(src), "-c:a", "libopus", "-f", "webm", "-live", "1", str(live)], check=True)
         self.assertEqual(server.probe_duration_ms(live), 0, "這個檔案確實沒有長度")
-        self.start("whisper")
+        self.start("cohere")
         self.req(f"/api/import/file?meeting={MID}", raw=live.read_bytes())
         events = self.events()
         self.assertFalse(any(e["type"] == "error" for e in events), events)
@@ -245,7 +253,7 @@ class ImportHttpTest(ImportBase):
         self.assertIn("bad audio", err["error"])
 
     def test_unreadable_file_and_too_long(self):
-        self.start("whisper")
+        self.start("cohere")
         self.req(f"/api/import/file?meeting={MID}", raw="這不是音檔".encode() * 100)
         events = self.events()
         self.assertIn("看不懂", next(e for e in events if e["type"] == "error")["error"])
@@ -265,7 +273,7 @@ class ImportHttpTest(ImportBase):
         orig = server.ImportJob._ffmpeg
         seen = []
         with mock.patch.object(server, "MAX_IMPORT_MS", 0), mock.patch.object(server.ImportJob, "_ffmpeg", lambda job, args: seen.append(args) or orig(job, args)):
-            self.start("whisper")
+            self.start("cohere")
             self.req(f"/api/import/file?meeting={MID}", raw=live.read_bytes())
             self.assertIn("太長", next(e for e in self.events() if e["type"] == "error")["error"])
         self.assertEqual(seen[0][seen[0].index("-t") + 1], "60", "轉檔帶 -t 上限")
@@ -286,18 +294,18 @@ class ImportHttpTest(ImportBase):
 
     def test_stale_slot_uses_last_upload_activity(self):
         # 很早就開始、但一直在收資料的上傳不算丟下；十分鐘沒收到資料才讓出位置
-        self.start("whisper")
+        self.start("cohere")
         job = server.IMPORTS[MID]
         other = "1" * 32
         self.drafts.put_meta(other, {"state": "recording"})
         job.created = time.monotonic() - 3600
-        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "whisper"})[0], 409)
+        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "cohere"})[0], 409)
         job.touched = time.monotonic() - 601
-        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "whisper"})[0], 200)
+        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "cohere"})[0], 200)
         self.assertNotIn(MID, server.IMPORTS)
 
     def test_upload_finishing_after_its_slot_was_taken_is_dropped(self):
-        self.start("whisper")
+        self.start("cohere")
         job = server.IMPORTS[MID]
         real = self.drafts.import_path
 
@@ -317,7 +325,7 @@ class ImportHttpTest(ImportBase):
             return orig(job, ["-re", *args] if "-progress" in args else args)
 
         with mock.patch.object(server.ImportJob, "_ffmpeg", realtime):
-            self.start("whisper")
+            self.start("cohere")
             job = server.IMPORTS[MID]
             self.req(f"/api/import/file?meeting={MID}", raw=wav_bytes(20))
             deadline = time.time() + 10
@@ -334,7 +342,7 @@ class ImportHttpTest(ImportBase):
         self.assertEqual(self.drafts.load(DRAFT)["meta"]["audio"], {})
 
     def test_write_error_during_upload_removes_partial_file(self):
-        self.start("whisper")
+        self.start("cohere")
         real = os.fdopen
 
         class DiskFull:
@@ -365,17 +373,17 @@ class ImportHttpTest(ImportBase):
 
     def test_validation(self):
         self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": DRAFT, "engine": "breeze"})[0], 400)
-        self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": "x", "engine": "whisper"})[0], 400)
-        self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": "a" * 32, "engine": "whisper"})[0], 404)
+        self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": "x", "engine": "cohere"})[0], 400)
+        self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": "a" * 32, "engine": "cohere"})[0], 404)
         self.assertEqual(self.req(f"/api/import/file?meeting={MID}", raw=b"x")[0], 409, "沒 start 不收檔")
         with mock.patch.object(server.Handler, "api_key", None):
             self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": DRAFT, "engine": "soniox"})[0], 503)
         with mock.patch.object(server, "media_tool", lambda name: None):
-            self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": DRAFT, "engine": "whisper"})[0], 503)
-        self.assertEqual(self.start("whisper")[0], 200)
+            self.assertEqual(self.req("/api/import/start", {"meeting": MID, "draft": DRAFT, "engine": "cohere"})[0], 503)
+        self.assertEqual(self.start("cohere")[0], 200)
         other = "1" * 32
         self.drafts.put_meta(other, {"state": "recording"})
-        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "whisper"})[0], 409, "同時只准一個匯入")
+        self.assertEqual(self.req("/api/import/start", {"meeting": "2" * 32, "draft": other, "engine": "cohere"})[0], 409, "同時只准一個匯入")
         self.assertEqual(self.req("/api/import/cancel", {"meeting": MID}), (200, {"ok": True}))
         self.assertEqual(self.events()[-1]["type"], "done", "還沒上傳就取消：直接結束")
         self.assertEqual(server.IMPORTS, {})
@@ -399,6 +407,18 @@ class CleanClientTokensTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "沒有 ffmpeg")
+class FileEnginesNeedClientModeTest(ImportBase):
+    """server 模式（主機有金鑰）不能選 Gemini、Groq、OpenAI（#231）：主機沒有這幾家的金鑰。"""
+
+    def test_rejected_in_server_mode(self):
+        for engine in ("gemini", "groq", "openai"):
+            status, body = self.start(engine)
+            self.assertEqual(status, 400, engine)
+            self.assertIn("模式不能用", body["error"])
+        self.assertEqual(server.IMPORTS, {})
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "沒有 ffmpeg")
 class ClientImportHttpTest(ImportBase):
     """client 模式（#114）：主機只轉檔，Soniox 由瀏覽器呼叫；主機就算有金鑰也不用。"""
     client = True
@@ -410,8 +430,8 @@ class ClientImportHttpTest(ImportBase):
             time.sleep(0.02)
         self.assertEqual(server.IMPORTS, {})
 
-    def upload(self, secs=12):
-        self.assertEqual(self.start("soniox"), (200, {"ok": True, "max_bytes": server.MAX_IMPORT_BYTES, "max_minutes": server.MAX_IMPORT_MS // 60000}))
+    def upload(self, secs=12, engine="soniox"):
+        self.assertEqual(self.start(engine), (200, {"ok": True, "max_bytes": server.MAX_IMPORT_BYTES, "max_minutes": server.MAX_IMPORT_MS // 60000}))
         job = server.IMPORTS[MID]
         self.assertTrue(job.client)
         self.assertIsNone(job.api_key, "client 模式不把主機的金鑰交給匯入")
@@ -447,6 +467,34 @@ class ClientImportHttpTest(ImportBase):
         self.assertEqual(self.soniox.requests, [], "主機不碰 Soniox")
         self.assert_audio_saved()
         self.assertEqual(self.req("/api/import/transcript", {"meeting": MID, "tokens": TOKENS})[0], 409, "送過就不再收")
+        self.assert_slot_freed()
+
+    def test_file_engines_fetch_the_audio_in_parts(self):
+        # Gemini、Groq、OpenAI（#231）：主機一樣只轉檔；瀏覽器用 start_ms／dur_ms 一段一段拿
+        job = self.upload(130, engine="gemini")
+        self.assertEqual(job.engine, "gemini")
+        whole = self.req(f"/api/import/audio?meeting={MID}", binary=True)[1]
+        status, part = self.req(f"/api/import/audio?meeting={MID}&start_ms=60000&dur_ms=60000", binary=True)
+        self.assertEqual(status, 200)
+        self.assertLess(len(part), len(whole) * 0.7, "只給那一段")
+        with tempfile.NamedTemporaryFile(suffix=".m4a") as f:
+            f.write(part)
+            f.flush()
+            self.assertAlmostEqual(server.probe_duration_ms(f.name), 60000, delta=1500)
+        status, last = self.req(f"/api/import/audio?meeting={MID}&start_ms=120000&dur_ms=1500000", binary=True)
+        self.assertEqual(status, 200)
+        with tempfile.NamedTemporaryFile(suffix=".m4a") as f:
+            f.write(last)
+            f.flush()
+            self.assertAlmostEqual(server.probe_duration_ms(f.name), 10000, delta=1500, msg="最後一段到檔尾為止")
+        for q in ("start_ms=200000&dur_ms=60000", "start_ms=0&dur_ms=1000", "start_ms=0&dur_ms=1900000", "start_ms=-1&dur_ms=60000",
+                  "start_ms=0", "dur_ms=60000", "start_ms=x&dur_ms=60000"):
+            self.assertEqual(self.req(f"/api/import/audio?meeting={MID}&{q}")[0], 400, q)
+        self.assertEqual(list(Path(tempfile.gettempdir()).glob("scribe-part-*")), [], "切出來的暫存檔用完就刪")
+        from fake_soniox import TOKENS
+        self.assertEqual(self.req("/api/import/transcript", {"meeting": MID, "tokens": TOKENS})[0], 200)
+        self.assertEqual(self.events()[-1]["type"], "done")
+        self.assertEqual(self.soniox.requests, [], "主機不碰任何轉錄服務")
         self.assert_slot_freed()
 
     def test_client_endpoints_need_a_waiting_import(self):

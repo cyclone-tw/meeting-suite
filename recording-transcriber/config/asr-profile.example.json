@@ -14,16 +14,20 @@
   "meeting_scribe_url": "https://scribe-host.example.ts.net:9443",
   "meeting_scribe_standby_url": "",
   "icloud_inbox": "Inbox",
-  "wiki_cli": "my-wiki",
+  "wiki_mcp_url": "https://wiki.example.com/mcp",
   "remote_host": "studio-mac",
+  "studio_port": 8766,
   "studio_drive": {
     "account_suffix": "@example.com",
     "folder": "My Drive/Meeting notes",
-    "label": "Google Drive"
+    "label": "Google Drive",
+    "dest": "Recordings and subtitles",
+    "account": "school"
   },
   "archive": {
     "drive_mount": "Library/CloudStorage/GoogleDrive-you@example.com/My Drive",
     "drive_prefix": "Archive/recording-transcripts/",
+    "drive_account": "personal",
     "icloud_prefix": "Archive/transcripts/"
   },
   "voice_memo_dir": "voice-memo-exports"

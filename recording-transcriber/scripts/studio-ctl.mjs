@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { stateDir, writePrivate } from "../lib/studio-project.mjs";
+import { studioPort } from "../lib/asr-profile.mjs";
 
 const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STUDIO = path.join(TOOL_ROOT, "scripts", "subtitle-studio.mjs");
@@ -23,7 +24,7 @@ const LAUNCH = path.join(TOOL_ROOT, "scripts", "studio-app-launch.sh");
 const ICON = path.join(TOOL_ROOT, "assets", "studio-app.icns");
 export const APP_NAME = "字幕工作室";
 
-export const studioPort = (env = process.env) => Number(env.CYCLONE_STUDIO_PORT || 8766);
+export { studioPort };
 export const pidFile = (env = process.env) => path.join(stateDir(env), "studio.pid");
 export const logFile = (env = process.env) => path.join(stateDir(env), "studio.log");
 // 正在啟動中的 Studio（還沒回應 healthz、還沒寫 pid 檔）：連點 Dock 圖示時，第二次就等它，不再開一個

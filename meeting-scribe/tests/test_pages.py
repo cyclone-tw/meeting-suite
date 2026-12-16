@@ -215,7 +215,8 @@ class BuildPagesTest(unittest.TestCase):
         p = self.csp_of(meta)
         self.assertEqual(p["connect-src"][:2], ["'self'", API])
         for src in ("https://api.soniox.com", "wss://stt-rt.soniox.com", "https://*.api.cognitive.microsoft.com",
-                    "wss://*.stt.speech.microsoft.com"):
+                    "wss://*.stt.speech.microsoft.com", "https://generativelanguage.googleapis.com", "https://api.groq.com",
+                    "https://api.openai.com"):
             self.assertIn(src, p["connect-src"])
         for src in p["connect-src"]:
             self.assertNotIn(src, ("*", "https:", "wss:", "http:", "ws:"))

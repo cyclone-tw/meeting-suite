@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { burnSubtitles, ffmpegFull, isTrimmed, keepFilter, prepareSubtitles, videoDurationMs } from "../scripts/subtitle-run.mjs";
 import { keepSegments, normalizeCuts, remapCues } from "../lib/cuts.mjs";
 import { toSrt } from "../lib/subtitle-text.mjs";
+import { cohereScript, useFakeCohere } from "./helpers/fake-cohere.mjs";
 
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 
@@ -77,8 +78,9 @@ test("recognised words come back at source times when only the kept parts were s
   const video = makeVideo(dir);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
-  // 假的 mlx_whisper：記下送來的音檔長度，回一句在接起來的音檔 1.2–1.8 秒講的話；假的 pi：不改字
-  fs.writeFileSync(path.join(bin, "mlx_whisper"), `#!/bin/sh\nffprobe -v error -show_entries format=duration -of csv=p=0 "$1" > "${dir}/sent.txt"\nwhile [ "$1" != "--output-dir" ]; do shift; done\nprintf '{"segments":[{"words":[{"word":"接縫後面","start":1.2,"end":1.8}]}]}' > "$2/audio.json"\n`, { mode: 0o755 });
+  // 假的本機 Cohere：記下送來的音檔長度，回一句在接起來的音檔 1.2–1.8 秒講的話；假的 pi：不改字
+  useFakeCohere(t, dir, cohereScript([{ start: 0, end: 4000, text: "接縫後面", words: [["接縫後面", 1200, 1800]] }],
+    `a=""; for x in "$@"; do [ "$p" = "--audio" ] && a="$x"; p="$x"; done\nffprobe -v error -show_entries format=duration -of csv=p=0 "$a" > "${dir}/sent.txt"`));
   fs.writeFileSync(path.join(bin, "pi"), `#!/bin/sh\necho '{"edits":[]}'\n`, { mode: 0o755 });
   const corr = path.join(dir, "corr.json");
   fs.writeFileSync(corr, JSON.stringify({ hints: [], fixed: [] }));
@@ -90,7 +92,7 @@ test("recognised words come back at source times when only the kept parts were s
   fs.mkdirSync(work);
   // 剪掉 1–3 秒：接起來的音檔 1.2 秒，是原片的 3.2 秒
   const keep = keepSegments([{ start: 1000, end: 3000 }], 6000);
-  const r = await prepareSubtitles({ video, privacy: "public", engine: "whisper", proofreader: "pi", terms: [], keep, durationMs: 6000 }, { work });
+  const r = await prepareSubtitles({ video, privacy: "public", engine: "cohere", proofreader: "pi", terms: [], keep, durationMs: 6000 }, { work });
   assert.ok(Math.abs(Number(fs.readFileSync(path.join(dir, "sent.txt"), "utf8")) - 4) < 0.1, "只送了保留的 4 秒");
   assert.equal(r.report.kept_ms, 4000);
   assert.equal(r.cues[0].start, 3200);

@@ -2,9 +2,49 @@
 
 版本規則：別人升級後要動手才能繼續用（設定、存檔格式、拿掉功能、最低版本）升大版號；新功能升小版號；修正與文件升修補號。0.x 期間大版號降為小版號。
 
-## v0.7.1（2026-11-17）
+## v0.8.0（2026-12-16）
+
+### 新功能
+
+- Anthropic key file for hosts managed over SSH (#244)
+- Claude API defaults to Sonnet 5.5 (#244)
+- Claude API as an AI choice, on the user's own Anthropic key (#244)
+- switch the AI on an open project from the Ask AI tab (#244)
+- 整理 saves to Drive before clearing, and can trash the Craig zip (#235)
+- save the whole project to Drive through drive-put, folder follows the title (#235)
+- edit a project title used for Drive, library, upload and handoff (#235)
+- local Cohere is the default local engine, MLX Whisper its fallback (#225)
+- local Cohere Transcribe as a Whisper fallback engine (#225)
+- Gemini as an AI proofreader on the Gemini API key (#223)
+- per-Mac studio_port in the user profile
+- MCP import_youtube makes a project from a video's own captions (#218)
+- MCP entry for agents, with second-pass corrections (#213)
+- archive to Drive through drive-put and Google's sha256 (#209)
+- read transcription prices from the shared price table (meeting-scribe#238)
+- transcription service table with Gemini, Groq and OpenAI (#205)
+- Cohere is the default on-device engine, Whisper its fallback (recording-transcriber#225)
+- local Cohere Transcribe as a Whisper fallback engine (recording-transcriber#225)
+- 轉錄服務價格表、查核紀錄、每場估算金額（#238）
+- Gemini 即時轉錄與模型選單（#236）
+- add Gemini, Groq and OpenAI as file-import engines (#231)
+- auto-lock the key vault after 4 hours idle instead of 30 minutes
+- sync student data through the A1 wiki MCP
 
 ### 修正
+
+- Claude API review nits from #245, #246 and #249 (#247)
+- 整理 dialog says videos are not saved to Drive, heading uses the title (#235)
+- let a "no subtitles" project go back to adding subtitles (#240)
+- a cut-off 308 body no longer fails the whole upload
+- find Craig tracks when the video starts long after the recording
+- a tab left open across a Studio restart says to reload, not "forbidden"
+- survive looping chunks instead of failing the whole file (#228)
+- say when a YouTube channel's authorization failed and offer to reconnect (#217)
+- read and write the wiki through the wiki MCP (#212)
+- use edited (post-cut) times so answers match the uploaded video (#203)
+- 太短的最後一段併進前一段（#231）
+
+## v0.7.1（2026-11-18）
 
 - make the Ask AI external-sources test independent of codex being installed (#199)
 

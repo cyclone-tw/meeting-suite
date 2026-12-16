@@ -1,4 +1,4 @@
-"""假的本機 ASR worker：和 asr_worker.py 同樣的 stdin／stdout 協定，不載模型。
+"""假的本機 ASR worker：和 cohere_worker.py 同樣的 stdin／stdout 協定，不載模型。
 
 每則請求回一個段落「第N段」（N 從 1 起），時間是整段長度。FAKE_ASR=halluc → 回字幕站口白；
 repeat → 回段內重複；error → 回 error；slow → 每段慢 0.3 秒；hang → 讀了不回；stuck → 完全不讀 stdin。回覆帶 pid 讓測試看有沒有重開。

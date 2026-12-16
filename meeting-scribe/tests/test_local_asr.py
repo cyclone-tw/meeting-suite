@@ -90,11 +90,11 @@ class ModelDirTest(unittest.TestCase):
     def test_resolves_cached_models(self):
         with tempfile.TemporaryDirectory() as d:
             hub = make_hub(d)
-            self.assertEqual(server.model_dir("whisper", hub).name, "abc123")
+            self.assertEqual(server.model_dir("cohere", hub).name, "abc123")
             self.assertIsNone(server.model_dir("nope", hub))
             self.assertIsNone(server.model_dir("breeze", hub), "Breeze 已拿掉（#55）")
         with tempfile.TemporaryDirectory() as d:
-            self.assertIsNone(server.model_dir("whisper", Path(d)))
+            self.assertIsNone(server.model_dir("cohere", Path(d)))
 
     def test_pinned_revision(self):
         pinned = {"pinned": {"label": "x", "repo": "someone/model-mlx", "revision": "deadbeef"}}
@@ -218,6 +218,55 @@ class SessionTest(unittest.TestCase):
                 hang.transcribe("/m/a", tone(500).tobytes())
             self.assertIsNone(hang.proc, "逾時就關掉程序")
 
+    def test_worker_restarts_on_engine_change(self):
+        worker = server.AsrWorker(command=FAKE)
+        self.addCleanup(worker._stop)
+        pid = lambda segs: segs[1]["text"].split("|")[2]  # noqa: E731
+        a = pid(worker.transcribe("/m/a", tone(500).tobytes())[0])
+        self.assertEqual(worker.engine, "cohere", "預設引擎是 Cohere（本機 Whisper 已退役，#245）")
+        b = pid(worker.transcribe("/m/a", tone(500).tobytes(), "", "other")[0])
+        self.assertNotEqual(a, b, "換引擎要換程序（各引擎是不同的 python）")
+        self.assertEqual(worker.engine, "other")
+
+    def test_session_passes_engine_to_worker(self):
+        calls = []
+
+        class Rec:
+            def transcribe(self, model, data, prompt="", engine="cohere"):
+                calls.append((model, engine))
+                return [{"start": 0, "end": 1, "text": "好"}], 1
+
+        s = server.LocalAsrSession(MID, worker=Rec())
+        self.addCleanup(s.close)
+        s.configure("/models/c", "", engine="cohere")
+        s.add_audio(tone(3000).tobytes())
+        s.end()
+        collect(s, lambda g: g and g[-1]["type"] == "done")
+        self.assertEqual(calls, [("/models/c", "cohere")])
+
+    def test_real_worker_command_and_env(self):
+        """不是測試指令時：依引擎選 python 與 worker，環境變數只留必要的，金鑰不帶過去。"""
+        py = Path(sys.executable)
+        seen = {}
+
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                seen["cmd"], seen["env"] = cmd, kw["env"]
+                raise OSError("stop here")
+
+        env = {"PATH": "/usr/bin", "HOME": "/h", "SONIOX_API_KEY": "secret", "CLAUDE_CODE_OAUTH_TOKEN": "t", "MEETING_SCRIBE_COHERE_PYTHON": str(py)}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(server.subprocess, "Popen", FakePopen):
+            w = server.AsrWorker()
+            with self.assertRaises(OSError):
+                w.transcribe("/m/c", tone(200).tobytes(), "", "cohere")
+        self.assertEqual(seen["cmd"], [str(py), "-I", str(server.COHERE_SCRIPT)])
+        self.assertEqual(seen["env"], {"PATH": "/usr/bin", "HOME": "/h", "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"})
+        with mock.patch.dict(os.environ, {"MEETING_SCRIBE_COHERE_PYTHON": "/nope/python"}), \
+                mock.patch.object(server, "COHERE_PYTHON", Path("/nope/python")):
+            self.assertIsNone(server.asr_python("cohere"))
+        self.assertIsNone(server.asr_python("nope"))
+        self.assertTrue(server.COHERE_SCRIPT.is_file())
+
     def test_worker_stuck_on_stdin_times_out(self):
         # 10 秒音訊約 430 KB，超過 pipe 緩衝，worker 不讀的話 write 會一直擋著
         with mock.patch.dict(os.environ, {"FAKE_ASR": "stuck"}), mock.patch.object(server, "ASR_TIMEOUT", 1):
@@ -281,7 +330,7 @@ class HttpTest(unittest.TestCase):
             mock.patch.object(server.Handler, "asr_hub", self.asr_hub),
             mock.patch.object(server.Handler, "hf_hub", hub_dir),
             mock.patch.object(server.Handler, "api_key", "k"),
-            mock.patch.object(server, "asr_python", lambda: Path(sys.executable)),
+            mock.patch.object(server, "asr_python", lambda engine="cohere": Path(sys.executable)),
             mock.patch.dict(os.environ, {"FAKE_ASR": ""}),
         ]
         for p in patches:
@@ -307,19 +356,39 @@ class HttpTest(unittest.TestCase):
     def test_engines_listing(self):
         status, body = self.req("/api/engines")
         self.assertEqual(status, 200)
-        self.assertEqual({e["id"]: e["ok"] for e in body["engines"]}, {"soniox": True, "whisper": True})
+        self.assertEqual({e["id"]: e["ok"] for e in body["engines"]}, {"soniox": True, "cohere": True})
+        self.assertEqual([e["id"] for e in body["engines"]], ["soniox", "cohere"], "本機 Whisper 已退役（#245），本機只剩 Cohere")
+        # 沒有 python 時 Cohere 顯示還沒裝好
+        with mock.patch.object(server, "asr_python", lambda engine="cohere": None):
+            got = {e["id"]: (e["ok"], e["reason"]) for e in self.req("/api/engines")[1]["engines"] if e["id"] != "soniox"}
+        self.assertEqual(got, {"cohere": (False, "missing")})
+        # 舊頁面或舊設定送來的 whisper 一律當成不支援的引擎
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper"})[0], 503)
+
+    def test_cohere_flow_uses_cohere_model(self):
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere"}), (200, {"ok": True}))
+        self.assertEqual(self.asr_hub.get(MID).engine, "cohere")
+        self.assertEqual(self.req(f"/api/local/audio?meeting={MID}", raw=tone(3000).tobytes())[0], 202)
+        self.assertEqual(self.req("/api/local/end", {"meeting": MID}), (200, {"ok": True}))
+        with urllib.request.urlopen(f"{self.base}/api/local/events?meeting={MID}", timeout=20) as r:
+            events = [json.loads(line[6:]) for line in r.read().decode().splitlines() if line.startswith("data: ")]
+        self.assertEqual([e["type"] for e in events], ["tokens", "done"])
+        self.assertIn("models--CohereLabs--cohere-transcribe-2.0-nano", events[0]["tokens"][1]["text"])
+        self.assertEqual(self.worker.engine, "cohere")
+        with mock.patch.object(server, "asr_python", lambda engine="cohere": None if engine == "cohere" else Path(sys.executable)):
+            self.assertEqual(self.req("/api/local/start", {"meeting": "1" * 32, "engine": "cohere"})[0], 503)
 
     def test_start_validation(self):
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper"}, header=False)[0], 403)
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere"}, header=False)[0], 403)
         self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "soniox"})[0], 503)
         self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "breeze"})[0], 503, "Breeze 已拿掉，舊頁面送來也不接")
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": ["whisper"]})[0], 503, "engine 不是字串也要回錯誤，不是斷線")
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": ["cohere"]})[0], 503, "engine 不是字串也要回錯誤，不是斷線")
         self.assertEqual(self.req(f"/api/local/audio?meeting={MID}", raw=tone(100).tobytes())[0], 404, "沒 start 不收音訊")
-        with mock.patch.object(server, "asr_python", lambda: None):
-            self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper"})[0], 503)
+        with mock.patch.object(server, "asr_python", lambda engine="cohere": None):
+            self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere"})[0], 503)
 
     def test_full_flow_streams_tokens(self):
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "terms": ["資源教室", "IEP"]}), (200, {"ok": True}))
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "terms": ["資源教室", "IEP"]}), (200, {"ok": True}))
         audio = (tone(5500) + silence(600) + tone(2000)).tobytes()
         for i in range(0, len(audio), 32000):
             self.assertEqual(self.req(f"/api/local/audio?meeting={MID}", raw=audio[i:i + 32000])[0], 202)
@@ -329,16 +398,16 @@ class HttpTest(unittest.TestCase):
             events = [json.loads(line[6:]) for line in r.read().decode().splitlines() if line.startswith("data: ")]
         self.assertEqual([e["type"] for e in events], ["tokens", "tokens", "done"])
         self.assertEqual(events[0]["tokens"][0]["text"], "第1段")
-        self.assertIn("abc123", events[0]["tokens"][1]["text"], "用的是快取 refs/main 指的 Whisper 版本")
+        self.assertIn("abc123", events[0]["tokens"][1]["text"], "用的是快取 refs/main 指的模型版本")
         self.assertIn("資源教室、IEP", events[0]["tokens"][1]["text"])
 
     def test_start_offset_shifts_timestamps(self):
         # 服務重啟後頁面用同一場重新開始，時間戳要接在已送過的音訊後面（#74）
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "offset_ms": "1"})[0], 400)
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "offset_ms": -5})[0], 400)
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "offset_ms": True})[0], 400)
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "offset_ms": server.MAX_LIFETIME * 1000 + 1})[0], 400, "超過一場最長時間")
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper", "offset_ms": 60000}), (200, {"ok": True}))
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "offset_ms": "1"})[0], 400)
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "offset_ms": -5})[0], 400)
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "offset_ms": True})[0], 400)
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "offset_ms": server.MAX_LIFETIME * 1000 + 1})[0], 400, "超過一場最長時間")
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere", "offset_ms": 60000}), (200, {"ok": True}))
         self.assertEqual(self.req(f"/api/local/audio?meeting={MID}", raw=tone(3000).tobytes())[0], 202)
         self.assertEqual(self.req("/api/local/end", {"meeting": MID}), (200, {"ok": True}))
         with urllib.request.urlopen(f"{self.base}/api/local/events?meeting={MID}", timeout=20) as r:
@@ -347,7 +416,7 @@ class HttpTest(unittest.TestCase):
 
     def test_duplicate_audio_seq_is_dropped(self):
         # 回應遺失後重送同一包（同一個 seq）不能重複餵給辨識（#76）
-        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "whisper"}), (200, {"ok": True}))
+        self.assertEqual(self.req("/api/local/start", {"meeting": MID, "engine": "cohere"}), (200, {"ok": True}))
         chunk = tone(1000).tobytes()
         self.assertEqual(self.req(f"/api/local/audio?meeting={MID}&seq=1", raw=chunk), (202, {"queued": True}))
         self.assertEqual(self.req(f"/api/local/audio?meeting={MID}&seq=1", raw=chunk), (202, {"queued": False, "duplicate": True}))

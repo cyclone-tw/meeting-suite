@@ -11,6 +11,7 @@ import path from "node:path";
 import { icloudRoot } from "./paths.mjs";
 import { readManifest } from "./manifest.mjs";
 import { icloudInboxName } from "./asr-profile.mjs";
+import { titleOf } from "./studio-project.mjs";
 
 export const handoffSubdir = (inbox = icloudInboxName()) => (inbox ? path.join(inbox, "to-wiki") : "");
 export const handoffEnabled = (inbox = icloudInboxName()) => Boolean(handoffSubdir(inbox));
@@ -199,8 +200,9 @@ export function handoffFromStudio(p, { dir, icloud = icloudRoot(), inbox = iclou
   date ||= localDate(now);
   const checks = cues.filter((c) => c.ai?.length).slice(0, 15)
     .map((c) => `[${hms(c.start / 1000)}] AI 校對把${c.ai.map((e) => `「${e.find}」改成「${e.replace}」`).join("、")}`);
+  const title = titleOf(p);   // 使用者改過的專案標題（#235）
   const handoff = renderHandoff({
-    title: p.name, date,
+    title, date,
     source: p.source?.url || video,
     durationSec: (p.duration_ms || cues[cues.length - 1].end) / 1000,
     language: p.lang && p.lang !== "zh" ? p.lang : "unknown",   // 中文專案照舊
@@ -220,5 +222,5 @@ export function handoffFromStudio(p, { dir, icloud = icloudRoot(), inbox = iclou
     createdAt: now.toISOString(),
   });
   const segments = cues.map((c) => ({ start: c.start / 1000, end: c.end / 1000, text: c.text }));
-  return writeHandoff({ date, title: p.name, handoff, transcript: renderTranscript({ title: p.name, segments }) }, { icloud, inbox });
+  return writeHandoff({ date, title, handoff, transcript: renderTranscript({ title, segments }) }, { icloud, inbox });
 }

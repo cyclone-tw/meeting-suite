@@ -8,7 +8,7 @@
 //                                          create the job dir, run it detached
 //   prepare <job>                          create an empty subtitle job; the MacBook
 //                                          then rsyncs the video into <job>/input/
-//   subtitle <job> --input <name> [--privacy P] [--engine soniox|whisper] [--proofreader claude|codex|…] [--burn] [--terms a,b]
+//   subtitle <job> --input <name> [--privacy P] [--engine soniox|cohere] [--proofreader claude|codex|…] [--burn] [--terms a,b]
 //                                          run scripts/subtitle-run.mjs detached (#825)
 //   status <job>                           print status.json
 //   pack <job>                             tar of harvestable files on stdout
@@ -19,7 +19,7 @@
 // continues in a detached child; the caller polls `status`.
 //
 // Transcript jobs take YouTube URLs or files the user dropped in the iCloud
-// inbox; for iCloud files the engine is mlx (local, no cloud fallback).
+// inbox; for iCloud files the engine is local Cohere (no cloud fallback, #225; MLX Whisper retired in #228).
 //
 // Subtitle jobs: the video arrives over tailnet
 // (rsync into the job dir) and the input is deleted when the run ends to free
@@ -36,6 +36,7 @@ import { isYouTubeUrl } from "./download-yt.mjs";
 import { icloudInboxDir, normalizeLanguage, runtimeIdentity } from "../lib/asr-profile.mjs";
 import { parseLastJson } from "../lib/json-tail.mjs";
 import { checkProofreader } from "../lib/proofreaders.mjs";
+import { cohereAvailable } from "../lib/cohere-local.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 const TOOL_ROOT = path.resolve(path.dirname(SELF), "..");
@@ -50,7 +51,7 @@ const HARVEST = ["manifest.json", "cleanup-receipt.json", "transcripts", "output
 const SUBTITLE_RUN = process.env.CYCLONE_SUBTITLE_RUN_SCRIPT || path.join(TOOL_ROOT, "scripts", "subtitle-run.mjs");
 const SAFE_INPUT = /^source\.[a-z0-9]{2,5}$/;
 
-// sshd hands non-interactive sessions a minimal PATH; mlx_whisper lives in
+// sshd hands non-interactive sessions a minimal PATH; user tools live in
 // ~/.local/bin and ffmpeg / yt-dlp / node in the Homebrew prefix.
 process.env.PATH = [
   path.join(os.homedir(), ".local", "bin"),
@@ -178,7 +179,7 @@ async function cmdPing() {
     claude: fs.existsSync(claudeBin()),
     ...runtimeIdentity(),
     node: process.version,
-    mlx_whisper: which("mlx_whisper") ? true : false,
+    cohere: cohereAvailable(),
     ffmpeg: which("ffmpeg") ? true : false,
     yt_dlp: ytdlp.status === 0 ? ytdlp.stdout.trim() : "",
     icloud_inbox: fs.existsSync(icloudInbox()),
@@ -265,7 +266,7 @@ function subtitleRequest(args) {
   if (!SAFE_INPUT.test(request.input)) throw new Error("input must be source.<ext> inside the job's input dir");
   if (!MEDIA_EXTENSIONS.has(path.extname(request.input))) throw new Error("unsupported media type");
   if (!["public", "sensitive", "student-private"].includes(request.privacy)) throw new Error("invalid privacy class");
-  if (!["soniox", "whisper"].includes(request.engine)) throw new Error("invalid engine");
+  if (!["soniox", "cohere"].includes(request.engine)) throw new Error("invalid engine");
   if (request.size !== undefined && !["small", "medium", "large"].includes(request.size)) throw new Error("invalid subtitle size");
   if (request.style !== undefined && !["box", "outline"].includes(request.style)) throw new Error("invalid subtitle style");
   checkProofreader(request.proofreader, request.privacy);
@@ -352,7 +353,7 @@ function cmdRun(id) {
       writeStatus(dir, { step: "icloud-download" });
       source = resolveInboxFile(request.icloud);
       materialize(source);
-      engine = "mlx";
+      engine = "local";
     }
     writeStatus(dir, { step: "transcribe" });
     // 交接單由 MacBook 收割後寫（#49），mini 不寫，免得同一份交兩次

@@ -20,13 +20,23 @@ async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "X-Studio-Token": TOKEN, ...(opts.body ? { "Content-Type": "application/json" } : {}) } });
   const j = await r.json().catch(() => ({}));
   // 主機的錯誤訊息是中文：照字典換成介面的語言（I18N.msg 認得帶 {名稱} 的訊息，查不到照原樣）
-  if (!r.ok) throw Object.assign(new Error(j.error ? I18N.msg(j.error) : `HTTP ${r.status}`), { status: r.status, busy: j.busy, handoff: j.handoff });
+  if (j.stale) staleTab();
+  if (!r.ok) throw Object.assign(new Error(j.error ? I18N.msg(j.error) : `HTTP ${r.status}`), { status: r.status, busy: j.busy, handoff: j.handoff, reauth: j.reauth, drive_failed: j.drive_failed });
   return j;
+}
+// 工作室重開過、這個分頁還是舊的那一頁（#232）：之後每個動作都會被拒絕，所以留一個不會自己消失的「重新整理」
+function staleTab() {
+  if (staleTab.shown) return;
+  staleTab.shown = true;
+  toast(esc(_("字幕工作室重新啟動過，這個分頁已經失效。")), [{ label: _("重新整理頁面"), solid: true, run: () => location.reload() }], 0);
 }
 const post = (path, body = {}) => api(path, { method: "POST", body: JSON.stringify(body) });
 
 // ---- 共用 ----
 let alertTimer = 0;
+// AI 的名稱（#244）：claude 是訂閱的 Claude Code、claude-api 是用 Anthropic 金鑰計費；其他照程式名稱
+const agentName = (n) => (!n || n === "claude" ? "Claude" : n === "claude-api" ? "Claude API" : n);
+const agentLabel = (n) => (!n || n === "claude" ? _("Claude（訂閱，預設）") : n === "claude-api" ? _("Claude API（用金鑰計費）") : n);
 function showAlert(msg) {
   $("#alertText").textContent = msg;
   $("#alert").hidden = false;
@@ -67,7 +77,11 @@ function setView(v) {
   $("#libToggle").hidden = v === "closed";
   $("#burnOpen").hidden = v !== "editor";
   $("#ytOpen").hidden = v !== "editor";
+  $("#subsAdd").hidden = v !== "editor" || !state.p?.plain;   // 不要字幕的專案改成上字幕（#240）
   $("#wikiOpen").hidden = v !== "editor" || !FEATURES.has("handoff");
+  $("#titleEdit").hidden = v !== "editor";
+  $("#driveSave").hidden = v !== "editor" || !state.p?.drive_options;   // 經 drive-put 存時才有（#235）
+  if (v !== "editor" && $("#titleIn")) { $("#titleIn").onblur = null; $("#titleIn").remove(); $("#projName").hidden = false; }   // 改標題改到一半換畫面：不存
   if (v !== "editor") { $("#saveNote").textContent = ""; video.pause(); if (typeof leaveEditorTimeline === "function") leaveEditorTimeline(); }
   // 離開預覽粗剪（從左欄點了專案之類）：縮圖串流、預覽影片一起停（trim.js）
   if (v !== "trim") { if (typeof leaveTrim === "function") leaveTrim(); else pvideo.pause(); }

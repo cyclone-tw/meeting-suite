@@ -49,6 +49,12 @@ class KeyModeConfigTest(unittest.TestCase):
         client = {e["id"]: e["ok"] for e in server.engines_status(None, None, "client")}
         self.assertEqual((client["soniox"], client["azure"]), (True, True), "金鑰在裝置上：server 沒金鑰也能選")
         self.assertFalse({e["id"]: e["ok"] for e in server.engines_status(None, None, "server")}["soniox"])
+        # 只能匯入檔案的三家（#231）只在 client 模式出現，並標成 file_only
+        files = [e["id"] for e in server.engines_status(None, None, "client") if e.get("file_only")]
+        self.assertEqual(files, ["groq", "openai"])
+        # Gemini（#236）也能即時轉錄：不標 file_only
+        self.assertIn("gemini", [e["id"] for e in server.engines_status(None, None, "client") if not e.get("file_only")])
+        self.assertFalse({"gemini", "groq", "openai"} & {e["id"] for e in server.engines_status("k", None, "server")})
 
 
 class ClientModeHttpTest(unittest.TestCase):
@@ -147,6 +153,9 @@ class PageSecurityTest(unittest.TestCase):
         self.assertIn("https://api.soniox.com", conn)
         self.assertIn("wss://stt-rt.soniox.com", conn)
         self.assertIn("https://*.api.cognitive.microsoft.com", conn)
+        # 只能匯入檔案的三家（#231）
+        for src in ("https://generativelanguage.googleapis.com", "wss://generativelanguage.googleapis.com", "https://api.groq.com", "https://api.openai.com"):
+            self.assertIn(src, conn)
         # Azure SDK 的計時器用 data: 網址建 Worker（送音訊落後即時時才會建）；擋掉的話辨識會被取消（PR #111 review）
         self.assertIn("data:", p["worker-src"])
         sdk = (server.WEB / "vendor" / "azure-speech-sdk-1.52.0.bundle-min.js").read_text(encoding="utf-8")
@@ -165,6 +174,19 @@ class PageSecurityTest(unittest.TestCase):
         self.assertNotRegex(self.page, r"fetch\((?!ASR_URLS|api\(|\$\{|u,|url|\w+\.url)[^)]*soniox", "Soniox 網址只能來自 ASR_URLS")
         self.assertIn('xhr.open("POST", ASR_URLS.sonioxApi + "/files")', self.page)
         self.assertIn("azureToken: (region) => `https://${region}.api.cognitive.microsoft.com/sts/v1.0/issueToken`", self.page)
+        # Gemini、Groq、OpenAI（#231）：網址寫死；Gemini 的上傳網址是對方回傳的，只接受寫死網址底下的
+        self.assertIn('gemini: "https://generativelanguage.googleapis.com",', self.page)
+        self.assertIn('geminiWs: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",', self.page)
+        # Gemini 即時轉錄（#236）：連線只帶短效金鑰，主金鑰只送 auth_tokens
+        self.assertIn('new WebSocket(ASR_URLS.geminiWs + "?access_token=" + encodeURIComponent(token))', self.page)
+        self.assertIn("fetch(`${ASR_URLS.gemini}/v1beta/auth_tokens`", self.page)
+        self.assertIn('groq: "https://api.groq.com/openai/v1",', self.page)
+        self.assertIn('openai: "https://api.openai.com/v1",', self.page)
+        self.assertIn('if (!up.startsWith(base + "/")) throw', self.page)
+        self.assertNotRegex(self.page, r"fetch\((?!ASR_URLS|api\(|\$\{|u,|up,|url|\w+\.url)[^)]*(groq|openai\.com|generativelanguage)",
+                            "這三家的網址只能來自 ASR_URLS")
+        # Gemini 的轉錄結果不留在 Google
+        self.assertIn("store: false", self.page)
 
     def test_vault_uses_strong_key_derivation(self):
         m = re.search(r"PBKDF2_ITER = (\d+)", self.page)

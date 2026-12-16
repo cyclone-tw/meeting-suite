@@ -11,6 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createStudio, redactPaths } from "../scripts/subtitle-studio.mjs";
 import { appleScript, buildApp, health, pidFile, logFile, start, status, stop } from "../scripts/studio-ctl.mjs";
+import { resetAsrProfileCache } from "../lib/asr-profile.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -202,3 +203,31 @@ test("the launcher finds node without a PATH and passes the command through", (t
   // 這台的 Homebrew 有 node 就會找到；沒有就要清楚說找不到
   if (bad.status !== 3) assert.match(bad.stderr, /找不到 node/);
 });
+
+// 個人設定 studio_port：Dock App、studio:start、直接跑都用同一個埠（不靠 shell 的環境變數）
+test("studio:start uses this Mac's studio_port when CYCLONE_STUDIO_PORT is not set", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-ctl-port-"));
+  const port = await freePort();
+  const profile = path.join(dir, "asr-profile.json");
+  fs.writeFileSync(profile, JSON.stringify({ studio_port: port }));
+  const before = process.env.CYCLONE_ASR_PROFILE_USER;
+  process.env.CYCLONE_ASR_PROFILE_USER = profile;
+  resetAsrProfileCache();
+  const env = { ...process.env, CYCLONE_STUDIO_STATE: path.join(dir, "state"), CYCLONE_MEETING_SCRIBE_URL: "" };
+  delete env.CYCLONE_STUDIO_PORT;
+  t.after(async () => {
+    const p = (() => { try { return JSON.parse(fs.readFileSync(pidFile(env), "utf8")).pid; } catch { return 0; } })();
+    if (p) { try { process.kill(p, "SIGKILL"); } catch { /* 已經停了 */ } }
+    if (before === undefined) delete process.env.CYCLONE_ASR_PROFILE_USER; else process.env.CYCLONE_ASR_PROFILE_USER = before;
+    resetAsrProfileCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const r = await start({ env, open: false });
+  assert.equal(r.started, true);
+  assert.equal(await health(port), true, "照個人設定的埠號開");
+  assert.equal(JSON.parse(fs.readFileSync(pidFile(env), "utf8")).port, port);
+  assert.match(fs.readFileSync(logFile(env), "utf8"), new RegExp(`127\\.0\\.0\\.1:${port}/`));
+  assert.equal((await status(env)).running, true);
+  assert.equal((await stop({ env })).stopped, true);
+});
+

@@ -28,7 +28,7 @@
 | --- | --- |
 | [FFmpeg](https://ffmpeg.org/legal.html)（`ffmpeg`、`ffmpeg-full`） | LGPL-2.1 以上；含 GPL 元件的組建（例如 `ffmpeg-full`）整體是 GPL |
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense |
-| [mlx-whisper](https://github.com/ml-explore/mlx-examples) | MIT |
+| [mlx-audio](https://github.com/Blaizzy/mlx-audio)（本機 Cohere，選用；版本鎖在 `config/cohere-requirements.txt`） | MIT |
 | [Claude Code](https://code.claude.com/) | Anthropic 的商業條款 |
 | [Codex CLI](https://github.com/openai/codex)（選用備援） | Apache-2.0；使用時另依 OpenAI 條款 |
 | [Tailscale](https://tailscale.com/)（選用） | 用戶端程式依 Tailscale 條款，部分元件 BSD-3-Clause |
@@ -38,8 +38,8 @@
 
 | 模型 | 用在哪裡 | 授權 |
 | --- | --- | --- |
-| [mlx-community/whisper-large-v3-mlx](https://huggingface.co/mlx-community/whisper-large-v3-mlx)（由 OpenAI Whisper 轉換） | 本機辨識（mlx-whisper） | MIT |
-| [Xenova/whisper-small](https://huggingface.co/Xenova/whisper-small)（ONNX 版 Whisper） | 沒有 mlx-whisper 時的本機備援（transformers.js） | Apache-2.0；原始 Whisper 權重 MIT |
+| [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | 本機辨識（mlx-audio，選用） | Apache-2.0 |
+| [Xenova/whisper-small](https://huggingface.co/Xenova/whisper-small)（ONNX 版 Whisper） | 沒有 Apple 晶片時的本機備援（transformers.js，`--engine whisper`） | Apache-2.0；原始 Whisper 權重 MIT |
 
 ## 雲端服務（各依其服務條款與隱私政策）
 

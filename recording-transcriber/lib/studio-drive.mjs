@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findDrivePut } from "./drive-put.mjs";
 
 const pad = (n) => String(n).padStart(2, "0");
 const stampOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}${pad(d.getMinutes())}`;
@@ -84,6 +85,27 @@ export function driveWhere(env = process.env, profile = {}) {
 // 設定成不存：CYCLONE_STUDIO_DRIVE_DIR 是空字串，或沒設也沒有 studio_drive
 export const driveDisabled = (env = process.env, profile = {}) =>
   env.CYCLONE_STUDIO_DRIVE_DIR === "" || (env.CYCLONE_STUDIO_DRIVE_DIR === undefined && !(profile.studio_drive?.account_suffix && profile.studio_drive?.folder));
+
+// ---- 經 Drive API 存（#235）----
+// 個人設定 studio_drive.dest 是「我的雲端硬碟」底下的資料夾（例如「錄影與字幕」），studio_drive.account 是預設帳號
+// （school／personal，沒寫是 school），再加上這台有 drive-put，就改用 drive-put 存：不複製進 ~/Library/CloudStorage，
+// 每個檔都和 Google 收到的 sha256 比對。CYCLONE_STUDIO_DRIVE_DIR 有設（測試、指定本機資料夾）時照舊複製。
+export const DRIVE_ACCOUNTS = ["school", "personal"];
+export function driveApi(env = process.env, profile = {}, { find = findDrivePut } = {}) {
+  if (env.CYCLONE_STUDIO_DRIVE_DIR !== undefined) return null;
+  const cfg = profile.studio_drive || {};
+  const dest = typeof cfg.dest === "string" ? cfg.dest.split("/").map((x) => x.trim()).filter(Boolean).join("/") : "";
+  if (!dest || dest.split("/").some((x) => x === "." || x === "..")) return null;
+  const bin = find(env);
+  if (!bin) return null;
+  return { bin, dest, account: DRIVE_ACCOUNTS.includes(cfg.account) ? cfg.account : "school" };
+}
+// 畫面上的帳號名稱（不翻：和 Drive 網頁上看到的一樣用中文）
+export const accountLabel = (account) => (account === "personal" ? "個人 Drive" : "學校 Drive");
+// 一次存檔最多等多久：文字幾秒就好；有影片時照大小放寬（以每秒 1.5 MB 估），最少 2 分鐘
+export const driveTimeoutMs = (bytes) => 120_000 + Math.ceil((Number(bytes) || 0) / (1.5 * 1024 * 1024)) * 1000;
+// Drive 網頁上的資料夾；id 只收 Drive 的格式
+export const driveFolderUrl = (id) => (/^[A-Za-z0-9_-]{10,}$/.test(String(id || "")) ? `https://drive.google.com/drive/folders/${id}` : "");
 
 // ---- 在另一個程序裡存（#105）----
 // Google Drive 桌面版卡住時，讀寫它的資料夾會一直等。整件事交給一個小程序做、超過時間就放棄：

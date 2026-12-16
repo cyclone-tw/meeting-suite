@@ -25,7 +25,7 @@ async function openProject(id, { quiet = false } = {}) {
   state.p = p;
   layoutSet(LAYOUT_KEYS.last, id);
   history.replaceState(null, "", `#${id}`);
-  $("#projName").textContent = p.name;
+  $("#projName").textContent = p.title || p.name;
   $("#privBadge").hidden = p.privacy === "public";
   if (p.status === "ready") return showEditor(p);
   showProcessing(p);
@@ -40,6 +40,7 @@ function showProcessing(p) {
   $("#procSub").hidden = failed;
   $("#procFail").hidden = !failed;
   $("#procRun").hidden = failed || !p.job;
+  $("#skipSubs").hidden = !p.can_skip;   // 還沒有字幕就停止或失敗：也可以不上字幕（#240）
   $("#retryBtn").textContent = stopped ? _("重新開始") : _("重試");
   $("#procError").style.color = stopped ? "inherit" : "var(--warn)";
   $("#procError").textContent = stopped
@@ -128,8 +129,26 @@ $("#retryBtn").onclick = async () => {
   try { await post(`/api/projects/${state.id}/retry`); openProject(state.id); } catch (e) { showAlert(e.message); }
 };
 
+$("#skipSubs").onclick = async () => {
+  try { await post(`/api/projects/${state.id}/no-subtitles`); openProject(state.id); } catch (e) { showAlert(e.message); }
+};
+// 不要字幕的專案改成上字幕（#240）：回到預覽粗剪那一頁選語言、字幕來源與分軌。
+// 那一頁真的打開了才離開專案（影片不見或還在 iCloud 時留在編輯頁）
+$("#subsAdd").onclick = async () => {
+  const p = state.p;
+  if (!p?.plain) return;
+  await flushSave();
+  if (saveFailed || dirty) { showAlert(_("還有修改沒存成功，先不換畫面。等右上角顯示「已儲存」再按一次。")); return; }
+  await openTrim(p.video);
+  if (trim.info?.project !== p.id || state.id !== p.id) return;
+  state.id = "";
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  markLibNow();
+};
+
 function showEditor(p) {
   setView("editor");
+  watchRev();   // 別處（例如 agent 透過 MCP）改了這支就重新載入（#213）
   setStep(4);
   state.cues = p.cues;
   state.cuts = p.cuts || [];
@@ -294,8 +313,19 @@ function footNote(r) {
   if (!r) { $("#listFoot").textContent = _("{n} 句", { n: state.cues.length }) + (pCuts().length ? " · " + _("剪掉 {n} 段", { n: pCuts().length }) : ""); return; }
   const parts = [_("{n} 句", { n: state.cues.length })];
   if (r.edits) parts.push(_("AI 改了 {n} 處", { n: r.edits.applied }));
-  if (r.soniox?.audio_ms) parts.push(_("Soniox {min} 分鐘 ≈ NT${cost}", { min: (r.soniox.audio_ms / 60000).toFixed(1), cost: (r.soniox.cost_usd * 32).toFixed(1) }));
-  if (r.claude?.calls) parts.push(r.proofreader === "claude" ? _("Claude {n} 次（訂閱，API 等值 NT${cost}）", { n: r.claude.calls, cost: (r.claude.cost_usd * 32).toFixed(1) }) : _("{name} {n} 次", { name: r.proofreader, n: r.claude.calls }));
+  // 辨識費（meeting-scribe#238）：不管用哪一家都列；價格與匯率來自價格表（報告裡的 usd_twd，舊報告沒有就用 32）
+  const twd = r.usd_twd || 32, nt = (usd) => (usd * twd).toFixed(1);
+  const asrCost = (name, x) => x.cost_usd == null ? _("{name} {min} 分鐘（沒有價格資料）", { name, min: (x.audio_ms / 60000).toFixed(1) })
+    : x.reused || x.resumed ? _("{name} 沿用之前的辨識結果，沒有再付費", { name })
+    : _("{name} {min} 分鐘 ≈ NT${cost}", { name, min: (x.audio_ms / 60000).toFixed(1), cost: nt(x.cost_usd) });
+  if (r.soniox?.audio_ms) parts.push(asrCost("Soniox", r.soniox));
+  if (r.cloud?.audio_ms) parts.push(asrCost(r.cloud.label, r.cloud));
+  if (r.local_asr) parts.push(_("本機辨識不另計費"));
+  if (r.engine === "youtube-captions") parts.push(_("用現成字幕，沒有辨識費"));
+  if (r.prices === "fallback") parts.push(_("（讀不到價格表，用內建價格估算）"));
+  if (r.claude?.calls) parts.push(r.proofreader === "claude" ? _("Claude {n} 次（訂閱，API 等值 NT${cost}）", { n: r.claude.calls, cost: nt(r.claude.cost_usd) })
+    : r.proofreader === "claude-api" ? _("Claude API {n} 次（約 NT${cost}）", { n: r.claude.calls, cost: nt(r.claude.cost_usd) })
+    : _("{name} {n} 次", { name: r.proofreader, n: r.claude.calls }));
   if (r.corrections) parts.push(_("錯字表 {n} 組{note}", { n: r.corrections.hints + r.corrections.fixed, note: r.corrections.source === "cache" ? _("（mini 連不上，用本機快取）") : "" }));
   if (r.vocabulary) parts.push(r.vocabulary === "stale" ? _("詞彙表不是最新的（wiki 連不上，用之前存的）") : _("詞彙未載入（wiki 讀不到詞彙表）"));
   if (pCuts().length) parts.push(_("剪掉 {n} 段（紅色），燒字幕時一起剪掉", { n: pCuts().length }));
@@ -426,7 +456,7 @@ const aiItems = () => state.p?.suggestions?.items || [];
 const aiWhy = (reason) => I18N.msg(reason.replace(/^[^：]*：/, ""));   // 不翻：正規式去掉「類型：」前綴；說明文字是主機給的，查字典換語言
 function renderAi(p) {
   clearTimeout(aiPoll);
-  $("#aiWho").textContent = p.proofreader === "claude" || !p.proofreader ? "Claude" : p.proofreader;
+  $("#aiWho").textContent = agentName(p.proofreader);
   const running = p.job?.kind === "suggest";
   const sug = p.suggestions;
   $("#aiRun").hidden = !running;
@@ -454,7 +484,8 @@ function renderAi(p) {
   const total = items.filter((x) => aiChecked.has(x.id)).reduce((n, x) => n + x.end - x.start, 0);
   const kept = cutOps.keptDuration(cutOps.keepSegments(state.cuts, eDur()));
   $("#aiSum").innerHTML = _("找到 {found} 處可以剪，勾選的共 {sel}，全部剪完約 {left}。", { found: `<b>${items.length}</b>`, sel: `<b>${fmtLen(total)}</b>`, left: fmtLen(Math.max(0, kept - total)) }) +
-    (sug.usage?.calls ? `<br><span class="muted">${_("AI 呼叫 {n} 次{note}", { n: sug.usage.calls, note: p.proofreader === "claude" ? _("（訂閱，API 等值 NT${cost}）", { cost: (sug.usage.cost_usd * 32).toFixed(1) }) : "" })}</span>` : "") +
+    (sug.usage?.calls ? `<br><span class="muted">${_("AI 呼叫 {n} 次{note}", { n: sug.usage.calls, note: p.proofreader === "claude" ? _("（訂閱，API 等值 NT${cost}）", { cost: (sug.usage.cost_usd * 32).toFixed(1) })
+      : p.proofreader === "claude-api" ? _("（約 NT${cost}）", { cost: (sug.usage.cost_usd * 32).toFixed(1) }) : "" })}</span>` : "") +
     (sug.error ? `<br><span style="color:var(--warn)">${_("AI 那段沒成功，只列出本機找到的：{err}", { err: esc(I18N.msg(sug.error)) })}</span>` : "") +
     (sug.warning ? `<br><span style="color:var(--warn)">${esc(I18N.msg(sug.warning))}</span>` : "") +
     (sug.dropped ? `<br><span style="color:var(--warn)">${esc(I18N.msg(sug.dropped))}</span>` : "");
@@ -522,3 +553,50 @@ $("#aiDismiss").onclick = () => {
   changed();
   renderAi(state.p);
 };
+
+// 專案標題（#235）：標頭名稱旁的筆按鈕。Enter 或離開就存，Esc 不存；清空就回到 AI 建議的名稱或檔名
+function editTitle() {
+  if (!state.p || $("#titleIn")) return;
+  const id = state.id, name = $("#projName");
+  const inp = document.createElement("input");
+  inp.id = "titleIn";
+  inp.className = "text-in";
+  inp.maxLength = 100;
+  inp.value = state.p.title || "";
+  inp.placeholder = state.p.name;
+  inp.setAttribute("aria-label", _("專案標題"));
+  name.hidden = true;
+  $("#titleEdit").hidden = true;
+  name.after(inp);
+  inp.focus();
+  inp.select();
+  let done = false;
+  // pin：按 Enter 是確定要這個名稱，沒改過的 AI 建議也存成自己的標題；點別處離開只有改過才存
+  const finish = async (keep, pin = false) => {
+    if (done) return;
+    done = true;
+    const text = inp.value;
+    inp.onblur = null;
+    inp.remove();
+    name.hidden = false;
+    $("#titleEdit").hidden = $("#editor").hidden;
+    if (!keep || state.id !== id) return;
+    if (text.trim() === (state.p.title || "") && (state.p.title_set || !pin || !text.trim())) return;
+    try {
+      const r = await post(`/api/projects/${id}/title`, { title: text });
+      if (state.id !== id) return;
+      Object.assign(state.p, r);
+      name.textContent = r.title;
+      if (state.p.drive?.api && state.p.drive.folder_id) { state.p.drive = { ...state.p.drive, pending: true }; pollDrive(); }   // Drive 資料夾跟著改名（#235，recap.js）
+      if (typeof renderLib === "function") renderLib();   // 影片庫也換成新標題（layout.js）
+    } catch (e) {
+      toast(esc(e.message));
+    }
+  };
+  inp.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true, true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  };
+  inp.onblur = () => finish(true);
+}
+$("#titleEdit").onclick = editTitle;

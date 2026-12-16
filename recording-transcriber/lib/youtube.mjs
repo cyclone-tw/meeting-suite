@@ -182,6 +182,10 @@ const nextOffset = (headers) => {
   const m = /bytes=0-(\d+)/.exec(headers.get("range") || "");
   return m ? Number(m[1]) + 1 : 0;
 };
+// 只看狀態碼與標頭、內容丟掉的回應：讀內容時連線被切（Node 的 fetch 回 "terminated"）不算失敗。
+// Google 的續傳 308 常這樣，進度在 Range 標頭裡，內容本來就是空的。
+const discard = (r) => r.text().catch(() => "");
+
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   const t = setTimeout(resolve, ms);
   signal?.addEventListener("abort", () => { clearTimeout(t); reject(new Error("cancelled")); }, { once: true });
@@ -213,15 +217,15 @@ export async function uploadVideo({ fetch, getToken, file, meta, notify = true, 
         r = null;   // 網路斷了：下面問 Google 收到哪裡
       }
       if (r && (r.status === 200 || r.status === 201)) { onProgress(1); return await readJson(r); }
-      if (r?.status === 308) { await r.text(); offset = nextOffset(r.headers); failures = 0; onProgress(offset / size); continue; }
+      if (r?.status === 308) { await discard(r); offset = nextOffset(r.headers); failures = 0; onProgress(offset / size); continue; }
       if (r && r.status === 401) {
-        await r.text();
+        await discard(r);
         if (++failures > RETRIES) throw googleError(401, {});
         await getToken(true);
         continue;
       }
       if (r && r.status < 500) throw googleError(r.status, await readJson(r));
-      if (r) await r.text();
+      if (r) await discard(r);
       // 5xx 或斷線：等一下再問進度
       if (++failures > RETRIES) throw new Error("網路一直斷，上傳停在一半；請確認網路後再上傳一次");
       await sleep(backoffMs * 2 ** (failures - 1), signal);
@@ -233,9 +237,9 @@ export async function uploadVideo({ fetch, getToken, file, meta, notify = true, 
         continue;
       }
       if (q.status === 200 || q.status === 201) { onProgress(1); return await readJson(q); }
-      if (q.status === 308) { await q.text(); offset = nextOffset(q.headers); onProgress(offset / size); continue; }
+      if (q.status === 308) { await discard(q); offset = nextOffset(q.headers); onProgress(offset / size); continue; }
       if (q.status === 404 || q.status === 410) throw new Error("上傳工作過期了，請再上傳一次");
-      await q.text();
+      await discard(q);
     }
   } finally {
     await fd.close();

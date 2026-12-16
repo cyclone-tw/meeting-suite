@@ -20,10 +20,10 @@ export const WIKI_MCP = fileURLToPath(new URL("../scripts/wiki-mcp.mjs", import.
 
 // 外部來源（#192，只有 Ask AI 勾了才帶）：
 //   web  → 只開 WebSearch（搜尋），不開 WebFetch：字幕是不可信資料，不讓它能叫 agent 去開任意網址
-//   wiki → 只掛 wiki 轉接器（query 搜尋、get 讀全文，都是唯讀；見 lib/wiki-mcp.mjs），{ bin }＝wiki 查詢工具
+//   wiki → 只掛 wiki 轉接器（search 搜尋、read 讀全文，都是唯讀；見 lib/wiki-mcp.mjs），{ url, helper }＝wiki MCP（#212）
 // 都沒有時和以前一樣：沒有任何工具、空的 MCP 設定
 export function claudeArgs(model, systemPrompt, { web = false, wiki = null } = {}) {
-  const servers = wiki ? { wiki: { command: process.execPath, args: [WIKI_MCP, "--bin", wiki.bin] } } : {};
+  const servers = wiki ? { wiki: { command: process.execPath, args: [WIKI_MCP, "--url", wiki.url, "--helper", wiki.helper] } } : {};
   const allowed = [...(web ? ["WebSearch"] : []), ...(wiki ? ["mcp__wiki"] : [])];
   return [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -41,7 +41,8 @@ export function agentEnv(env = process.env) {
   delete out.SONIOX_API_KEY;
   delete out.CYCLONE_SONIOX_KEY_FILE;
   // lib/keys.mjs 解析的其他憑證也一併清掉（#163）：逐字稿是不可信資料，agent 不該讀到任何金鑰
-  for (const k of ["GROQ_API_KEY", "APIFY_TOKEN", "GROQ_CONFIG_JSON", "APIFY_CONFIG_JSON"]) delete out[k];
+  // 轉錄服務表（#205）的 Gemini、OpenAI 也是
+  for (const k of ["GROQ_API_KEY", "APIFY_TOKEN", "GROQ_CONFIG_JSON", "APIFY_CONFIG_JSON", "GEMINI_API_KEY", "OPENAI_API_KEY", "CYCLONE_ANTHROPIC_API_KEY", "CYCLONE_ANTHROPIC_KEY_FILE"]) delete out[k];
   return out;
 }
 

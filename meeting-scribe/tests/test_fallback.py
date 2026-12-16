@@ -1,4 +1,4 @@
-"""Linux 主機與 Codex 備援（#108）：Claude 不能用時改用 Codex、同時整理上限與排隊、本機 Whisper 在 Linux 上不可用。"""
+"""Linux 主機與 Codex 備援（#108）：Claude 不能用時改用 Codex、同時整理上限與排隊、本機辨識（Cohere）在 Linux 上不可用。"""
 import json
 import os
 import sys
@@ -371,17 +371,17 @@ class HttpTest(unittest.TestCase):
     def test_local_engine_unsupported_on_linux(self):
         with mock.patch.object(server, "local_asr_supported", lambda: False):
             status, body = self.request("/api/engines")
-            whisper = next(e for e in body["engines"] if e["id"] == "whisper")
-            self.assertEqual((whisper["ok"], whisper["reason"]), (False, "unsupported"))
-            status, body = self.request("/api/local/start", {"meeting": MID, "engine": "whisper"})
+            local = next(e for e in body["engines"] if e["id"] == "cohere")
+            self.assertEqual((local["ok"], local["reason"]), (False, "unsupported"))
+            status, body = self.request("/api/local/start", {"meeting": MID, "engine": "cohere"})
             self.assertEqual((status, body["error"]), (503, server.LOCAL_UNSUPPORTED))
 
     def test_local_engine_missing_on_mac(self):
         with mock.patch.object(server, "local_asr_supported", lambda: True), \
-             mock.patch.object(server, "asr_python", lambda: None):
+             mock.patch.object(server, "asr_python", lambda engine="cohere": None):
             _, body = self.request("/api/engines")
-        whisper = next(e for e in body["engines"] if e["id"] == "whisper")
-        self.assertEqual((whisper["ok"], whisper["reason"]), (False, "missing"))
+        local = next(e for e in body["engines"] if e["id"] == "cohere")
+        self.assertEqual((local["ok"], local["reason"]), (False, "missing"))
 
 
 class AvailabilityTest(unittest.TestCase):

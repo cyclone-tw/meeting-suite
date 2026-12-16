@@ -23,7 +23,7 @@ The interface is in Traditional Chinese (Taiwan); button names below are given i
 | Soniox API key | Cloud speech recognition (default engine of both tools) | When using Soniox |
 | ffmpeg-full | Burning subtitles into video (needs libass) | When burning subtitles |
 | yt-dlp | Downloading YouTube videos and captions | When using YouTube |
-| mlx-whisper (Apple silicon) | Local recognition; audio never leaves the Mac | Optional |
+| Local Cohere (Apple silicon, Python 3.13 and mlx-audio) | Local recognition; audio never leaves the Mac, no cost | Optional |
 | Tailscale | Reaching the meeting app from a phone or another computer | Optional |
 
 ## Install
@@ -36,11 +36,17 @@ git clone https://github.com/cyclone-tw/meeting-suite.git ~/meeting-suite
 cd ~/meeting-suite/recording-transcriber && pnpm install --frozen-lockfile
 ```
 
-Optional local recognition:
+Optional local recognition (Cohere Transcribe 2.0 nano, Apache-2.0; mlx-audio versions are pinned in `config/cohere-requirements.txt`):
 
 ```bash
-brew install pipx && pipx install mlx-whisper
+brew install python@3.13
+python3.13 -m venv ~/.local/venvs/mlx-audio
+~/.local/venvs/mlx-audio/bin/python -m pip install pip==26.2
+~/.local/venvs/mlx-audio/bin/pip install -r ~/meeting-suite/recording-transcriber/config/cohere-requirements.txt
+HF_HUB_DISABLE_TELEMETRY=1 ~/.local/venvs/mlx-audio/bin/hf download CohereLabs/cohere-transcribe-2.0-nano
 ```
+
+Once the model is downloaded, transcription never touches the network. It takes no vocabulary list, has no speaker labels and supports 14 languages (not Cantonese). Without Apple silicon, use `--engine whisper` (Whisper small through transformers.js, CPU only, slower).
 
 ## Keys and authorisation
 
@@ -58,7 +64,7 @@ Keys never go into the repo, a chat or an issue.
 
 ```bash
 cd ~/meeting-suite/recording-transcriber
-node scripts/transcript-job.mjs ping        # one JSON line: whether ffmpeg, ffmpeg_full, mlx_whisper, claude and yt_dlp are available
+node scripts/transcript-job.mjs ping        # one JSON line: whether ffmpeg, ffmpeg_full, cohere, claude and yt_dlp are available
 pnpm test
 cd ../meeting-scribe && python3 -m unittest discover -s tests
 ```
@@ -131,12 +137,12 @@ Four ways, all into your own account:
 
 `account_suffix` is the end of the Google account, used to find the right Drive in `~/Library/CloudStorage`; `folder` is a folder inside that Drive (it must exist). Without this setting nothing is saved and the Drive row is hidden.
 
-**Transcription CLI: archive**: `pnpm run archive <package> --dest <path>` copies a transcript package to Drive (or iCloud Drive), checks every file's size and sha256, and only then deletes the local copy. Destinations are under `archive` in `asr-profile.json` (`drive_mount`, `drive_prefix`, `icloud_prefix`); see [`asr-profile.example.json`](recording-transcriber/config/asr-profile.example.json).
+**Transcription CLI: archive**: `pnpm run archive <package> --dest <path>` copies a transcript package to Drive (or iCloud Drive), checks every file's size and sha256, and only then deletes the local copy. When the copy goes into the Google Drive desktop app's folder the local copy is kept, because the app may not have uploaded it yet; delete it once Drive shows it uploaded. Destinations are under `archive` in `asr-profile.json` (`drive_mount`, `drive_prefix`, `icloud_prefix`); see [`asr-profile.example.json`](recording-transcriber/config/asr-profile.example.json).
 
 ### Commands
 
 ```bash
-pnpm run transcript -- "recording or video" --engine mlx     # local Whisper into a transcript package (SRT, VTT, Markdown)
+pnpm run transcript -- "recording or video" --engine cohere  # local Cohere into a transcript package (SRT, VTT, Markdown)
 pnpm run subtitle "video.mp4" --burn                         # subtitles in one step, burned into the video
 pnpm run speakers "video.mp4" ~/Downloads/craig-….zip --name account=Name   # label speakers from Discord tracks
 ```
@@ -165,7 +171,7 @@ pnpm run speakers "video.mp4" ~/Downloads/craig-….zip --name account=Name   # 
 - The code was written by Cyclone together with AI coding assistants.
 - Data and privacy:
   - Recordings, videos, transcripts and meeting drafts stay on your own computer (or a host you deploy yourself); saving to Google Drive, iCloud or YouTube happens only when you press the button, into your own account.
-  - Steps that send data to cloud services: Soniox (recognition, default), Microsoft Azure Speech (optional recognition), Anthropic Claude (proofreading and summaries through Claude Code; Codex is an optional fallback), Groq and Apify (optional), Google (YouTube upload, Drive). With local mlx-whisper the audio stays on the Mac, but the AI steps still send the text to Claude.
+  - Steps that send data to cloud services: Soniox (recognition, default), Microsoft Azure Speech (optional recognition), Anthropic Claude (proofreading and summaries through Claude Code; Codex is an optional fallback), Groq and Apify (optional), Google (YouTube upload, Drive). With local Cohere the audio stays on the Mac, but the AI steps still send the text to Claude.
   - Each service's own terms govern how it handles data; who you record, where you save and which services you use are your decision and responsibility.
 - Provided as is, without support or warranty; check AI-generated content yourself.
 - Third-party packages, models and services have their own licences and terms, outside the MIT licence; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

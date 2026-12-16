@@ -33,11 +33,11 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && lib.view && Date.now() - (lib.at || 0) > LIB_STALE_MS) renderLib();
 });
 // 這支專案的狀態變了（例如處理完）：改清單上的那一列，不重掃
-function libNoteStatus(id, status) {
+function libNoteStatus(id, status, plain = false) {
   const v = lib.view;
   if (!v || !id || !status) return;
   let changed = false;
-  const fix = (o) => { if (o && o.id === id && o.status !== status) { o.status = status; changed = true; } };
+  const fix = (o) => { if (o && o.id === id && (o.status !== status || Boolean(o.plain) !== plain)) { Object.assign(o, { status, plain }); changed = true; } };
   const walk = (n) => { n.videos.forEach((x) => fix(x.project)); n.dirs.forEach(walk); };
   v.folders.forEach(walk);
   v.files.forEach((x) => fix(x.project));
@@ -46,23 +46,28 @@ function libNoteStatus(id, status) {
   if (changed) drawLib();
 }
 
+// 不要字幕的專案也是 ready，但沒有字幕（#240）
+const libStatus = (p) => (p.plain && p.status === "ready" ? _("不要字幕") : LIB_STATUS[p.status] || p.status);
+const libDone = (p) => p?.status === "ready" && !p.plain;
 const libIcon = (kind, done) => kind === "yt"
   ? `<svg class="l-icon yt" aria-label="${esc(_("YouTube 連結"))}" role="img"><use href="#i-yt"/></svg>`
   : `<svg class="l-icon${done ? " done" : ""}" aria-label="${esc(done ? _("有字幕") : _("本機影片"))}" role="img"><use href="#i-film"/></svg>`;
-const libRow = (attr, icon, name, meta, extra = "") => `<li><button type="button" ${attr} title="${esc(name)}">${icon}<span class="l-text"><span class="l-name">${esc(name)}</span><span class="l-meta">${esc(meta)}</span></span></button>${extra}</li>`;
+const libRow = (attr, icon, name, meta, extra = "", tip = name) => `<li><button type="button" ${attr} title="${esc(tip)}">${icon}<span class="l-text"><span class="l-name">${esc(name)}</span><span class="l-meta">${esc(meta)}</span></span></button>${extra}</li>`;
 // 有專案的才有「整理…」（清掉處理資料、從清單拿掉）
 const manageBtn = (id, name) => `<button type="button" class="i-act" data-manage="${esc(id)}" title="${esc(_("整理…"))}" aria-label="${esc(_("整理 {name}", { name }))}">⋯</button>`;
 // 本機影片：做過字幕的直接開專案，還沒做的開預覽粗剪
 function videoRow(v, removable = false) {
-  const meta = [v.missing ? _("找不到這個檔案") : v.size ? fmtSize(v.size) : "", v.project ? LIB_STATUS[v.project.status] || v.project.status : "", v.offline ? _("在 iCloud") : ""].filter(Boolean).join(" · ");
+  const meta = [v.missing ? _("找不到這個檔案") : v.size ? fmtSize(v.size) : "", v.project ? libStatus(v.project) : "", v.offline ? _("在 iCloud") : ""].filter(Boolean).join(" · ");
   const attr = v.project ? `data-open="${esc(v.project.id)}"` : `data-video="${esc(v.path)}"${v.missing ? " disabled" : ""}`;
   const x = (v.project ? manageBtn(v.project.id, v.name) : "") + (!removable ? "" : `<button type="button" class="i-act" data-remove="${esc(v.path)}" title="${esc(_("從影片庫移除（不會刪掉檔案）"))}" aria-label="${esc(_("從影片庫移除 {name}", { name: v.name }))}">×</button>`);
-  return libRow(attr, libIcon("file", v.project?.status === "ready"), v.name, meta, x);
+  // 有標題（#235）就顯示標題，檔名放在下面那行與滑過的提示
+  const title = v.project?.title && v.project.title !== v.name ? v.project.title : "";
+  return libRow(attr, libIcon("file", libDone(v.project)), title || v.name, title ? `${v.name} · ${meta}` : meta, x, title ? `${title}\n${v.name}` : v.name);
 }
 // 專案（YouTube 連結、影片不在影片庫裡的）
 function projectRow(p) {
-  const meta = [p.duration_ms ? fmtClock(p.duration_ms) : "", p.status === "ready" ? "" : LIB_STATUS[p.status] || p.status].filter(Boolean).join(" · ");
-  return libRow(`data-open="${esc(p.id)}"`, libIcon(p.link ? "yt" : "file", !p.link && p.status === "ready"), p.name, meta, manageBtn(p.id, p.name));
+  const meta = [p.duration_ms ? fmtClock(p.duration_ms) : "", libDone(p) ? "" : libStatus(p)].filter(Boolean).join(" · ");
+  return libRow(`data-open="${esc(p.id)}"`, libIcon(p.link ? "yt" : "file", !p.link && libDone(p)), p.title || p.name, meta, manageBtn(p.id, p.name));
 }
 const countVideos = (n) => n.videos.length + n.dirs.reduce((s, d) => s + countVideos(d), 0);
 
@@ -70,7 +75,7 @@ const countVideos = (n) => n.videos.length + n.dirs.reduce((s, d) => s + countVi
 function dirHtml(node, q, cls = "lib-dir", head = "") {
   const key = cls === "lib-group" ? `root:${node.path}` : node.path;
   const hit = (name) => !q || name.toLowerCase().includes(q);
-  const videos = node.videos.filter((v) => hit(v.name));
+  const videos = node.videos.filter((v) => hit(v.name) || hit(v.project?.title || ""));
   const dirs = node.dirs.map((d) => dirHtml(d, q)).filter(Boolean);
   if (q && !videos.length && !dirs.length) return "";
   const open = q ? true : foldOpen(key, cls === "lib-group");
@@ -90,14 +95,14 @@ function drawLib() {
   const hit = (name) => !q || String(name).toLowerCase().includes(q);
   const removeBtn = (p, name) => `<button type="button" class="g-remove" data-remove="${esc(p)}" title="${esc(_("從影片庫移除（不會刪掉資料夾裡的檔案）"))}" aria-label="${esc(_("從影片庫移除 {name}", { name }))}">×</button>`;
   const parts = [
-    groupHtml("g:links", _("YouTube 連結"), "i-yt", v.links.filter((p) => hit(p.name)).map(projectRow), q),
+    groupHtml("g:links", _("YouTube 連結"), "i-yt", v.links.filter((p) => hit(p.name) || hit(p.title || "")).map(projectRow), q),
     ...v.folders.map((f) => {
       if (f.missing) return q ? "" : `<details class="lib-group" data-fold="${esc(`root:${f.path}`)}" open><summary title="${esc(f.path)}"><svg class="l-icon dir" aria-hidden="true"><use href="#i-folder"/></svg><span class="g-name">${esc(f.name)}</span>${removeBtn(f.path, f.name)}</summary><p class="lib-missing">${esc(_("找不到這個資料夾，可能搬走或改名了。"))}</p></details>`;
       const html = dirHtml(f, q, "lib-group", removeBtn(f.path, f.name));
       return html && f.truncated ? html.replace(/<\/details>$/, `<p class="lib-missing">${esc(_("影片太多，只列出前面一部分。可以改加入裡面的子資料夾。"))}</p></details>`) : html;
     }),
     groupHtml("g:files", _("單獨加入的影片"), "i-film", v.files.filter((f) => hit(f.name)).map((f) => videoRow(f, true)), q),
-    groupHtml("g:others", _("其他專案"), "i-folder", v.others.filter((p) => hit(p.name)).map(projectRow), q),
+    groupHtml("g:others", _("其他專案"), "i-folder", v.others.filter((p) => hit(p.name) || hit(p.title || "")).map(projectRow), q),
   ].filter(Boolean);
   // 清單檔壞掉：伺服器先當空的、不覆寫；講清楚，免得以為資料夾都不見了
   if (v.broken && !q) parts.unshift(`<p class="lib-missing">${esc(_("影片庫的清單檔讀不到，先顯示空的。加入或移除時會把舊檔留一份成 library.json.broken。"))}</p>`);
@@ -109,8 +114,9 @@ function drawLib() {
 // 標出現在開著的：專案用 id，預覽粗剪用影片路徑
 function markLibNow() {
   const vid = !$("#trim").hidden && trim.info ? trim.info.video : "";
+  const pid = state.id || (vid && trim.info.project) || "";
   for (const b of $("#libTree").querySelectorAll("button[data-open], button[data-video]")) {
-    const now = Boolean((state.id && b.dataset.open === state.id) || (vid && b.dataset.video === vid));
+    const now = Boolean((pid && b.dataset.open === pid) || (vid && b.dataset.video === vid));
     b.classList.toggle("now", now);
     b.setAttribute("aria-current", now ? "true" : "false");
   }
@@ -329,6 +335,6 @@ function showChapNow(ms) {
 // 編輯頁打開時（showEditor 呼叫）：影片庫已經讀過就不整份重掃，只更新這支的狀態（處理完變「有字幕」）
 function enterLayout() {
   applyLayout();
-  if (lib.view && state.id) { libNoteStatus(state.id, state.p?.status); markLibNow(); } else renderLib();
+  if (lib.view && state.id) { libNoteStatus(state.id, state.p?.status, Boolean(state.p?.plain)); markLibNow(); } else renderLib();
   renderChapters();
 }

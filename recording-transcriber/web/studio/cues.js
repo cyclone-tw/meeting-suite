@@ -168,20 +168,42 @@ function showCue() {
   $("#cutCueBtn").dataset.gone = gone ? "1" : "";
   const ai = $("#aiNote");
   ai.hidden = !c.ai?.length;
-  ai.innerHTML = c.ai?.length ? `${_("AI 修正了這句：{list}", { list: c.ai.map((e, k) => `${_("「{find}」→「{replace}」", { find: esc(e.find), replace: esc(e.replace) })} <button class="btn sm" data-revert="${k}">${_("改回原字")}</button>`).join(" ") })} <button class="btn sm" data-ok>${_("沒問題")}</button>` : "";
+  // agent 透過 MCP 改的（#213）：標出是誰，可以把那一批整批改回
+  const batches = [...new Set((c.ai || []).map((e) => e.batch).filter(Boolean))];
+  ai.innerHTML = c.ai?.length ? `${_("AI 修正了這句：{list}", { list: c.ai.map((e, k) => `${_("「{find}」→「{replace}」", { find: esc(e.find), replace: esc(e.replace) })}${e.by ? _("（{who} 改的）", { who: esc(e.by) }) : ""} <button class="btn sm" data-revert="${k}">${_("改回原字")}</button>`).join(" ") })} <button class="btn sm" data-ok>${_("沒問題")}</button>`
+    + batches.map((b) => ` <button class="btn sm" data-batch="${esc(b)}">${_("整批改回（{who} 這次改的 {count} 處）", { who: esc(c.ai.find((e) => e.batch === b).by || "agent"), count: batchCount(b) })}</button>`).join("") : "";
+}
+// 這一批在整份字幕裡改了幾處
+const batchCount = (b) => state.cues.reduce((n, c) => n + (c.ai || []).filter((e) => e.batch === b).length, 0);
+// 把一處 AI 修正改回原字（找得到新字才換），回傳有沒有換
+function revertAiEdit(c, edit) {
+  const target = edit.replace.replace(/[，。、！？；：]/gu, " ").trim();   // 不翻：正規式（比對中文標點）
+  if (!target || !c.text.includes(target)) return false;
+  c.text = c.text.replace(target, edit.find.replace(/[，。、！？；：]/gu, " ").trim());   // 不翻：正規式（比對中文標點）
+  return true;
 }
 const isEditing = () => document.activeElement === $("#cueText") || document.activeElement === $("#cueTr") || !!document.activeElement?.closest?.("#cueList input");
 
 $("#aiNote").onclick = (e) => {
   const c = state.cues[state.sel];
   if (!c) return;
-  const r = e.target.closest("[data-revert]"), ok = e.target.closest("[data-ok]");
-  if (!r && !ok) return;
+  const r = e.target.closest("[data-revert]"), ok = e.target.closest("[data-ok]"), all = e.target.closest("[data-batch]");
+  if (!r && !ok && !all) return;
   pushUndo();
-  if (r) {
-    const edit = c.ai[Number(r.dataset.revert)];
-    const target = edit.replace.replace(/[，。、！？；：]/gu, " ").trim();   // 不翻：正規式（比對中文標點）
-    c.text = c.text.replace(target, edit.find.replace(/[，。、！？；：]/gu, " ").trim());   // 不翻：正規式（比對中文標點）
+  if (all) {
+    // 整批改回（#213）：所有句子裡這一批的修正；之後又手動改過、找不到新字的那幾處只拿掉標記
+    const b = all.dataset.batch;
+    let n = 0;
+    state.cues.forEach((x, i) => {
+      if (!x.ai?.some((y) => y.batch === b)) return;
+      for (const y of x.ai.filter((y) => y.batch === b)) if (revertAiEdit(x, y)) n += 1;
+      x.ai = x.ai.filter((y) => y.batch !== b);
+      if (!x.ai.length) delete x.ai;
+      updateRow(i);
+    });
+    toast(_("改回了 {count} 處", { count: n }), [], 4000);
+  } else if (r) {
+    revertAiEdit(c, c.ai[Number(r.dataset.revert)]);
     c.ai = c.ai.filter((x0, k) => k !== Number(r.dataset.revert));
   } else {
     delete c.ai;
@@ -506,6 +528,33 @@ async function flushSave() {
     })
     .finally(() => { saving = null; });
   await saving;
+}
+// agent 透過 MCP 改了這支（#213）：編輯畫面開著時每 5 秒看一次版本（只回數字）。showEditor 開始看，離開編輯畫面就停。
+// 變了而且這裡沒有還沒存的修改，就重新載入；有的話不動，提示重新整理（存檔也會被擋，不會蓋掉 agent 改的）
+let revTimer = 0;
+function watchRev() {
+  clearTimeout(revTimer);
+  revTimer = setTimeout(async () => {
+    const id = state.id;
+    if (!id || $("#editor").hidden) return;
+    if (document.visibilityState === "visible" && !saving) {
+      try {
+        const r = await api(`/api/projects/${id}/rev`);
+        if (state.id === id && !$("#editor").hidden && r.rev !== state.rev) {
+          if (!dirty && !isEditing() && !state.editBefore && !state.trBefore) {
+            const sel = state.sel;
+            await openProject(id, { quiet: true });
+            if (state.id === id && sel >= 0) select(sel, false);
+            toast(_("字幕在別處改過了（例如 agent），已經重新載入"), [], 5000);
+          } else {
+            $("#saveNote").classList.add("err");
+            $("#saveNote").textContent = _("別處改過這支的字幕，請重新整理");
+          }
+        }
+      } catch { /* 下次再看 */ }
+    }
+    watchRev();
+  }, 5000);
 }
 window.addEventListener("beforeunload", (e) => { if (dirty || state.editBefore || state.trBefore) { flushSave(); e.preventDefault(); } });
 document.addEventListener("visibilitychange", () => { if (document.hidden) flushSave(); });

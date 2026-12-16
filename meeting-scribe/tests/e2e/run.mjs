@@ -42,7 +42,7 @@ async function withEnv(fn, { wav = SPEECH, pre, init, before, host = "127.0.0.1"
 const setup = (p, { ai = false, polish = false } = {}) =>
   p.ev(`document.getElementById("ai").checked = ${ai};
         if (document.getElementById("polish")) document.getElementById("polish").checked = ${polish};
-        engine.value = "whisper"; engine.onchange(); true`);
+        engine.value = "cohere"; engine.onchange(); true`);
 const record = async (p, ms) => {
   await p.ev(`document.getElementById("btn").click()`);
   // 開始錄音要等伺服器登記、瀏覽器取得假麥克風並載入 audioWorklet；排程 e2e 在冷啟動的 CI 機器上第一個情境偶爾超過 20 秒，所以放寬到 60 秒（真的卡死仍會失敗）
@@ -63,6 +63,7 @@ const words = (p) => p.ev(`finals.filter((t) => t.text !== "<end>").length`);
 
 // ---- client 模式（#105）：金鑰在瀏覽器；Soniox、Azure 換成頁面裡的假服務，不連外 ----
 const KEY_S = "snx-e2e-MASTER-SONIOX-1234", KEY_A = "az-e2e-MASTER-AZURE-5678", PASS = "correct horse 1";
+const KEY_G = "gem-e2e-MASTER-GEMINI-9012", KEY_Q = "gsk-e2e-MASTER-GROQ-3456";   // 只能匯入檔案的兩家（#231）
 const FAKE_ASR = `(() => {
   const log = window.__asr = { soniox: [], azure: [], ws: [], sdk: [] };
   const MASTER = { soniox: ${JSON.stringify(KEY_S)}, azure: ${JSON.stringify(KEY_A)} };
@@ -124,9 +125,71 @@ const FAKE_ASR = `(() => {
       this.__t = setTimeout(step, 0);
     }
   };
+  // 假的 Gemini（Files API＋interactions）與 Groq（/audio/transcriptions），#231。每次轉錄回兩個講者、一段英文
+  const GM = "https://generativelanguage.googleapis.com", GQ = "https://api.groq.com/openai/v1";
+  const fx = window.__fx = { calls: [], files: {}, n: 0, tokens: new Set(), liveTurn: 0, liveAudio: 0, usageCalls: 0 };
+  const fxJson = (status, obj, headers = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...headers } });
+  async function fxRoute(u, opt, h) {
+    const method = opt.method || "GET";
+    const call = { method, url: u.split("?")[0], key: h["x-goog-api-key"] || h.Authorization };
+    fx.calls.push(call);
+    if (u.startsWith(GM)) {
+      if (h["x-goog-api-key"] !== ${JSON.stringify(KEY_G)}) return fxJson(403, { error: { message: "bad key" } });
+      if (method === "POST" && u === GM + "/upload/v1beta/files") {
+        call.size = h["X-Goog-Upload-Header-Content-Length"];
+        return fxJson(200, {}, { "X-Goog-Upload-URL": GM + "/upload/v1beta/files?upload_id=u" + ++fx.n });
+      }
+      if (method === "POST" && u.startsWith(GM + "/upload/v1beta/files?upload_id=")) {
+        const id = "abc" + ++fx.n; fx.files[id] = opt.body.size; call.size = opt.body.size;
+        return fxJson(200, { file: { name: "files/" + id, uri: GM + "/v1beta/files/" + id, state: "ACTIVE" } });
+      }
+      let m = /^\\/v1beta\\/files\\/(\\w+)$/.exec(u.slice(GM.length));
+      if (m && method === "DELETE") { delete fx.files[m[1]]; return fxJson(200, {}); }
+      if (method === "POST" && u === GM + "/v1beta/interactions") {
+        call.body = JSON.parse(opt.body);
+        await new Promise((r) => setTimeout(r, window.__fxDelay ?? 400));
+        const w = (text, s, e, spk) => ({ type: "word_info", text, start_offset: s + "s", end_offset: e + "s", speaker: "spk:" + spk });
+        // __fxPartialUsage：第二段的用量少了輸出 token（#238 review：不完整就不能照 token 算）
+        const partial = window.__fxPartialUsage && ++fx.usageCalls === 2;
+        return fxJson(200, { status: "completed", usage: { input_tokens_by_modality: [{ modality: "audio", tokens: 1500 }, { modality: "text", tokens: 1 }], total_input_tokens: 1501, ...(partial ? {} : { total_output_tokens: 100 }) },
+          steps: [{ content: [{ type: "text", text: "x", annotations: [
+          w("今", 0.1, 0.2, 0), w("天。", 0.2, 0.4, 0), w("OK?", 2, 2.3, 1), w("So", 2.4, 2.5, 1), w("好。", 2.6, 2.8, 1)] }] }] });
+      }
+      if (method === "GET" && u.startsWith(GM + "/v1beta/models/")) return fxJson(200, { name: "models/" + u.split("/").pop() });
+      // 模型清單（#236）：只有名稱含 transcribe、支援對應方法的才該出現在選單
+      if (method === "GET" && u === GM + "/v1beta/models?pageSize=200") return fxJson(200, { models: [
+        { name: "models/gemini-3.5-transcribe", supportedGenerationMethods: ["generateContent", "countTokens"] },
+        { name: "models/gemini-3.5-transcribe-live", supportedGenerationMethods: ["bidiGenerateContent"] },
+        { name: "models/gemini-9-transcribe-live", supportedGenerationMethods: ["bidiGenerateContent"] },
+        { name: "models/gemini-3.8-live", supportedGenerationMethods: ["bidiGenerateContent"] },
+        { name: "models/gemini-4-pro", supportedGenerationMethods: ["generateContent"] }] });
+      // 即時轉錄的短效金鑰（#236）
+      if (method === "POST" && u === GM + "/v1beta/auth_tokens") {
+        call.body = JSON.parse(opt.body);
+        const name = "auth_tokens/fakeTOKEN" + ++fx.n;
+        fx.tokens.add(name);
+        return fxJson(200, { name });
+      }
+      return fxJson(404, {});
+    }
+    if (h.Authorization !== "Bearer " + ${JSON.stringify(KEY_Q)}) return fxJson(401, { error: { message: "bad key" } });
+    if (method === "GET" && u === GQ + "/models") return fxJson(200, { data: [] });
+    if (method === "POST" && u === GQ + "/audio/transcriptions") {
+      const fd = opt.body;
+      call.form = { model: fd.get("model"), response_format: fd.get("response_format"), language: fd.get("language"), prompt: fd.get("prompt"), size: fd.get("file").size, name: fd.get("file").name };
+      await new Promise((r) => setTimeout(r, window.__fxDelay ?? 400));
+      return fxJson(200, { text: "x", segments: [{ start: 0, end: 1.5, text: " 今天討論 written expression," }, { start: 1.5, end: 3, text: "and more." },
+        { start: 4, end: 5, text: "下週再談。" }, { start: 5, end: 6, text: "  " }] });
+    }
+    return fxJson(404, {});
+  }
   const real = window.fetch.bind(window);
   window.fetch = async (url, opt = {}) => {
     const u = String(url), h = opt.headers || {};
+    if (u.startsWith(GM + "/") || u.startsWith(GQ + "/")) {
+      if (opt.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      return fxRoute(u, opt, h);
+    }
     if (u.startsWith(SX + "/") && !u.startsWith(SX + "/auth/")) {
       if (opt.signal?.aborted) throw new DOMException("aborted", "AbortError");
       const [status, obj] = sxRoute(opt.method || "GET", u.slice(SX.length), h.Authorization, opt.body ? JSON.parse(opt.body) : null);
@@ -151,6 +214,43 @@ const FAKE_ASR = `(() => {
     return real(url, opt);
   };
   window.WebSocket = function (url, protocols) {
+    // 假的 Gemini Live（#236）：短效金鑰要是 auth_tokens 發的；手動分段，每段結束後回這一段的字（雙1、雙2…，照結束的順序編號）
+    if (url.startsWith("wss://generativelanguage.googleapis.com/ws/")) {
+      const g = { url, tok: new URL(url).searchParams.get("access_token"), readyState: 0, msgs: [], turns: 0, audio: 0,
+        emit(m) { if (this.onmessage) this.onmessage({ data: JSON.stringify(m) }); },
+        send(d) {
+          if (this.readyState !== 1) return;
+          const m = JSON.parse(d), ri = m.realtimeInput || {};
+          this.msgs.push(m.setup ? "setup" : Object.keys(ri)[0]);
+          if (m.setup) { this.setup = m.setup; setTimeout(() => this.emit({ setupComplete: {} }), 10); return; }
+          if (ri.activityStart) { this.turns++; this.turnAudio = 0; this.inTurn = true; return; }
+          if (ri.audio) {
+            this.audio++;
+            // __gmDropAfter：全部送了這麼多包音訊時，正在收音的這條連線意外斷掉（1011）
+            if (window.__gmDropAfter && ++fx.liveAudio >= window.__gmDropAfter && this.inTurn) {
+              window.__gmDropAfter = 0; this.readyState = 3; this.dropped = true;
+              setTimeout(() => this.onclose && this.onclose({ code: 1011, reason: "e2e drop" }), 0);
+              return;
+            }
+            if (++this.turnAudio === 2) this.emit({ serverContent: { interimInputTranscription: { text: "暫…" } } });
+            return;
+          }
+          if (ri.activityEnd) {
+            this.inTurn = false;
+            const n = ++fx.liveTurn;
+            if (n === window.__gmStallTurn) return;   // 這一段永遠不回
+            setTimeout(() => { this.emit({ serverContent: { inputTranscription: { text: "雙" + n } } }); this.emit({ serverContent: { generationComplete: true } }); }, window.__gmLag ?? (this === log.gm[0] ? 1000 : 60));   // 第一條比較慢：後面的段落會先回來，頁面要照順序排
+          }
+        },
+        close() { if (this.readyState === 3) return; this.readyState = 3; setTimeout(() => this.onclose && this.onclose({ code: 1000 }), 0); },
+      };
+      (log.gm = log.gm || []).push(g);
+      setTimeout(() => {
+        if (!fx.tokens.has(g.tok)) { g.readyState = 3; if (g.onclose) g.onclose({ code: 1008, reason: "bad token" }); return; }
+        g.readyState = 1; if (g.onopen) g.onopen();
+      }, 20);
+      return g;
+    }
     if (url !== "wss://stt-rt.soniox.com/transcribe-websocket") throw new Error("e2e 不准連外：" + url);
     const w = { url, protocols, readyState: 0, frames: 0, config: null, binaryType: "blob",
       emit(m) { if (this.onmessage) this.onmessage({ data: JSON.stringify(m) }); },
@@ -239,7 +339,7 @@ async function noLeak(p, reqs) {
   const kept = await p.ev(`JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])`);
   const rec = await p.ev(`(async () => JSON.stringify(await idb("readonly", (st) => st.get("v1")), (k, v) => v instanceof Uint8Array ? String.fromCharCode(...v) : v))()`);
   assert(reqs.length > 5, `應該攔到送往伺服器的請求：${reqs.length}`);
-  for (const k of [KEY_S, KEY_A]) {
+  for (const k of [KEY_S, KEY_A, KEY_G, KEY_Q]) {
     for (const part of [k, k.slice(4, 20), k.slice(-12)]) {
       assert(!kept.includes(part), "localStorage／sessionStorage 不能有金鑰明文");
       assert(!rec.includes(part), "IndexedDB 只能存加密後的金鑰");
@@ -350,7 +450,7 @@ const kids = (st, id) => st.files.filter((f) => f.parents.includes(id) && !f.tra
 const FOLDER = "application/vnd.google-apps.folder";
 
 const SCENARIOS = {
-  // 本機辨識一路到結束；Whisper 碎片要接成句子，不是一個碎片一行（#57）
+  // 本機辨識一路到結束；本機辨識的碎片要接成句子，不是一個碎片一行（#57）
   async "local-engine"() {
     await withEnv(async ({ page: p }) => {
       await setup(p);
@@ -360,6 +460,18 @@ const SCENARIOS = {
       assert(n >= 2, `應有至少 2 段辨識結果，實際 ${n}`);
       // 假 ASR 每 5～10 秒吐兩段都沒有句尾標點：合併正常時行數一定比碎片少，一個碎片一行就會失敗
       assert(lines >= 1 && lines < n, `碎片應接成句子：${lines} 行／${n} 段`);
+    });
+  },
+
+  // 本機 Whisper 已退役（#245，recording-transcriber#228）：選單只有 Soniox 與本機 Cohere；記住 Whisper 的瀏覽器每次都換成 Cohere
+  async "local-whisper-retired"() {
+    await withEnv(async ({ page: p }) => {
+      await p.until(`engine.options.length >= 2`, 10000);
+      const ids = await p.ev(`[...engine.options].map((o) => o.value).join(",")`);
+      assert(ids === "soniox,cohere", `選單：${ids}`);
+      await p.ev(`localStorage.setItem("ms.engine", "whisper"); true`);
+      await p.ev(`loadEngines().then(() => true)`);
+      assert(await p.ev(`engine.value === "cohere" && localStorage.getItem("ms.engine") === "cohere"`), "之前記住 Whisper 的要換成 Cohere");
     });
   },
 
@@ -1589,7 +1701,7 @@ print("\\n".join("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", p)) for p 
   },
 
   // 匯入錄好的檔案（#90）：選檔 → 上傳、轉檔、本機辨識的進度 → 跟錄完一樣進會後畫面；會議名稱接檔名；存 Drive 帶轉好的 m4a
-  async "import-whisper"() {
+  async "import-local"() {
     await withEnv(async ({ page: p, work }) => {
       await setup(p, { ai: true });
       const file = makeWav(path.join(tmpdir("imp"), "週三個案會議.wav"), { secs: 14 });
@@ -1880,7 +1992,7 @@ print("\\n".join("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", p)) for p 
     });
   },
 
-  // 個人修正清單：存了重新整理還在；正確的字接在這場名詞後面送給 Whisper，重複的只算一次
+  // 個人修正清單：存了重新整理還在；正確的字接在這場名詞後面當辨識提示詞，重複的只算一次
   async corrections() {
     await withEnv(async ({ page: p, port }) => {
       const r = await fetch(`http://127.0.0.1:${port}/api/corrections`, { method: "POST", headers: { "Content-Type": "application/json", "X-Meeting-Scribe": "1" },
@@ -2061,6 +2173,10 @@ print("\\n".join("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", p)) for p 
       const text = await p.ev(`finals.map((t) => t.text).join("")`);
       assert(await p.ev(`__asr.ws.length`) === 2 && text.endsWith("尾"), `換回 Soniox 後要正常收尾：${text}`);
       assert(await p.ev(`__asr.sdk.every((r) => r.closed)`), "換掉的 Azure 連線要關掉");
+      // 中途換服務（#238）：用過的每一家各列一行金額，依據寫在提示文字裡
+      const usage = await p.ev(`$("usageNote").textContent`), basis = await p.ev(`$("usageNote").title`);
+      assert(/Soniox 約 US\$/.test(usage) && /Azure 約 US\$/.test(usage), `兩家都要有金額：${usage}`);
+      assert(/Soniox 即時：[\d.]+ 分鐘 × 每小時 US\$0\.12（\d{4}-\d\d-\d\d 查核）/.test(basis) && /Azure 即時：.*每小時 US\$1（/.test(basis), `依據要寫出價格表的價格：${basis}`);
       await noLeak(p, reqs);
     });
   },
@@ -2147,6 +2263,204 @@ print("\\n".join("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", p)) for p 
       const dir = fs.readdirSync(path.join(work, "drive", "e2e"))[0];
       const files = fs.readdirSync(path.join(work, "drive", "e2e", dir));
       assert(files.includes("audio.m4a") && files.includes("transcript.txt"), `Drive 要有逐字稿與 m4a：${files}`);
+      await noLeak(p, reqs);
+    });
+  },
+
+  // Gemini 匯入（#231）：主機分段給音檔，瀏覽器逐段送 Gemini、時間接回原位、講者分段標、英文字之間補空格、雲端檔案刪掉
+  async "client-import-gemini"() {
+    await clientEnv(async ({ page: p, reqs }) => {
+      await vaultFill(p);
+      await p.ev(`vaultEditStart("gemini"); $("vaultKey").value = ${JSON.stringify(KEY_G)}; $("vaultSave").click(); true`);
+      await p.until(`!!vault.secrets.gemini`, 5000);
+      // 保管箱每一家都寫出價格（#238，來自價格表）
+      const vp = await p.ev(`[...document.querySelectorAll("#vaultList .vp")].map((x) => x.textContent)`);
+      assert(vp.length === 5 && /即時每小時約 US\$0\.54、匯入每小時約 US\$0\.3（2026-12-02 查核）/.test(vp.join("|")), `保管箱要列出價格：${JSON.stringify(vp)}`);
+      await p.ev(`[...$("vaultList").children].find((li) => li.textContent.includes("Gemini")).querySelectorAll("button")[1].click(); true`);
+      await p.until(`/Gemini 金鑰有效/.test($("vaultNote").textContent)`, 5000);
+      await p.until(`[...engine.options].some((o) => o.value === "gemini")`, 5000);
+      await p.ev(`engine.value = "gemini"; engine.onchange(); true`);
+      await p.ev(`FILE_PART_MS = 60000; $("ai").checked = false; window.__fxDelay = 600;
+        window.__stages = [];
+        // 直接讀進度文字：狀態列每秒才更新一次，假服務一段只要 0.6 秒，看狀態列可能剛好錯過
+        setInterval(() => { if (!importing) return; const t = importProgress().text; if (__stages.at(-1) !== t) __stages.push(t); }, 50); true`);
+      await dropWav(p, "研習.wav", 130);
+      await p.until(`phase === "done"`, 60000).catch(async (e) => { throw new Error(e.message + JSON.stringify(await p.ev("[__stages, __fx.calls.map((c) => c.method + ' ' + c.url)]"))); });
+      const stages = await p.ev("__stages");
+      assert(stages.some((t) => /Gemini 轉錄中（第 2／2 段）/.test(t)), `要顯示做到第幾段：${JSON.stringify(stages)}`);
+      const fx = JSON.parse(await p.ev(`JSON.stringify(__fx)`));
+      const gm = fx.calls.filter((c) => c.url.startsWith("https://generativelanguage"));
+      assert(gm.every((c) => c.key === KEY_G), "Gemini 的每個請求都用保管箱的金鑰");
+      const runs = gm.filter((c) => c.url.endsWith("/v1beta/interactions"));
+      assert(runs.length === 2, `130 秒、每段 60 秒，最後 10 秒併進第二段，轉 2 次：${runs.length}`);
+      const b = runs[0].body;
+      assert(b.store === false && b.model === "models/gemini-3.5-transcribe" && b.generation_config.transcription_config.language_codes[0] === "cmn-Hant-TW"
+        && b.generation_config.transcription_config.mode.timestamp_granularities[0] === "word", `轉錄設定不對：${JSON.stringify(b)}`);
+      assert(Object.keys(fx.files).length === 0 && gm.filter((c) => c.method === "DELETE").length === 2, "Gemini 上的檔案用完就刪");
+      const parts = reqs.filter((q) => q.url.includes("/api/import/audio")).map((q) => { const u = new URL(q.url).searchParams; return [u.get("start_ms"), u.get("dur_ms")]; });
+      assert(JSON.stringify(parts) === JSON.stringify([["0", "60000"], ["60000", "71000"]]), `向主機一段一段拿音檔，最後一段切到檔尾：${JSON.stringify(parts)}`);
+      const fin = await p.ev(`finals.filter((t) => t.text !== "<end>").map((t) => [t.text, t.start, t.speaker])`);
+      assert(fin.some(([t, s, spk]) => t === "今" && s === 60100 && spk === "2-1"), `第二段的時間要加回 60 秒、講者標成段-號：${JSON.stringify(fin)}`);
+      assert(fin.some(([t, s, spk]) => t === " So" && s === 62400 && spk === "2-2"), `英文字之間補空格：${JSON.stringify(fin)}`);
+      assert(/Gemini 約/.test(await p.ev(`$("usageNote").textContent`)), "用量要列 Gemini 的費用");
+      // Gemini 匯入照實際 token 算（#238）：兩段各 1500 個音訊 token、100 個輸出 token，用價格表的 token 單價
+      const gBasis = await p.ev(`$("usageNote").title`);
+      assert(/Gemini 匯入：輸入音訊 3,000 token × US\$2、輸出 200 token × US\$12/.test(gBasis), `要照 token 計算：${gBasis}`);
+      assert(/US\$0\.008/.test(await p.ev(`$("usageNote").textContent`)), "3000×2＋200×12 每 100 萬 token＝US$0.0084");
+      await noLeak(p, reqs);
+    });
+  },
+
+  // Gemini 即時轉錄（#236）：模型可以選、兩條連線輪流、依段落順序出字；主金鑰只換短效金鑰，連線網址只帶短效金鑰
+  async "client-gemini-live"() {
+    await clientEnv(async ({ page: p, reqs }) => {
+      await vaultFill(p);
+      await p.ev(`vaultEditStart("gemini"); $("vaultKey").value = ${JSON.stringify(KEY_G)}; $("vaultSave").click(); true`);
+      await p.until(`!!vault.secrets.gemini`, 5000);
+      await p.until(`document.querySelectorAll(".gm-models select")[0]?.options.length >= 2`, 5000);
+      const opts = await p.ev(`[...document.querySelectorAll(".gm-models select")].map((s) => [...s.options].map((o) => o.value))`);
+      assert(JSON.stringify(opts) === JSON.stringify([["gemini-3.5-transcribe-live", "gemini-9-transcribe-live"], ["gemini-3.5-transcribe"]]),
+        `選單只列名稱含 transcribe、支援對應方法的模型：${JSON.stringify(opts)}`);
+      await p.ev(`const s = document.querySelectorAll(".gm-models select")[0]; s.value = "gemini-9-transcribe-live"; s.onchange(); true`);
+      await p.until(`[...engine.options].some((o) => o.value === "gemini")`, 5000);
+      await p.ev(`engine.value = "gemini"; engine.onchange(); $("ai").checked = false; GEMINI_TURN_MIN_MS = 400; GEMINI_TURN_MAX_MS = 700; GEMINI_ROTATE_MS = 1500; true`);
+      assert(/gemini-9-transcribe-live/.test(await p.ev(`$("engineNote").textContent`)), "引擎說明要寫出選的模型");
+      await record(p, 3500);
+      await stopNow(p);
+      await p.until(`!recording && phase === "done" && !asr`, 20000);
+      const fin = await p.ev(`finals.filter((t) => t.text !== "<end>").map((t) => [t.text, t.start])`);
+      assert(fin.length >= 3, `至少要有 3 段：${JSON.stringify(fin)}`);
+      assert(fin.every(([t], i) => t === "雙" + (i + 1)), `段落要照順序、一段都不少：${JSON.stringify(fin)}`);
+      assert(fin.every(([, s], i) => i === 0 || s > fin[i - 1][1]), `每段的時間要往後：${JSON.stringify(fin)}`);
+      const gm = JSON.parse(await p.ev(`JSON.stringify(__asr.gm.map((g) => ({ url: g.url, setup: g.setup, turns: g.turns, audio: g.audio, closed: g.readyState === 3, msgs: g.msgs.slice(0, 3) })))`));
+      // 一開始兩條輪流；用超過 GEMINI_ROTATE_MS 的連線趁閒著換新的（真的是 8 分鐘，10 分鐘上限前），段落照樣一段不少
+      assert(gm[0].turns > 0 && gm[1].turns > 0, `兩條都要輪到：${JSON.stringify(gm.map((g) => g.turns))}`);
+      assert(gm.length >= 3 && gm.slice(2).some((g) => g.turns > 0), `用太久的連線要換新的，新的也要接手：${JSON.stringify(gm.map((g) => g.turns))}`);
+      const su = gm[0].setup;
+      assert(su.model === "models/gemini-9-transcribe-live" && su.inputAudioTranscription.languageCodes[0] === "cmn-Hant-TW"
+        && su.realtimeInputConfig.automaticActivityDetection.disabled === true && su.generationConfig.responseModalities[0] === "TEXT", `連線設定不對：${JSON.stringify(su)}`);
+      assert(gm.every((g) => g.closed), "結束後兩條連線都關掉");
+      assert(gm.every((g) => /access_token=auth_tokens%2FfakeTOKEN/.test(g.url) && !g.url.includes(KEY_G)), "連線網址只帶短效金鑰，不帶主金鑰");
+      const fx = JSON.parse(await p.ev(`JSON.stringify(__fx.calls.filter((c) => c.url.endsWith("/auth_tokens")))`));
+      assert(fx.length >= 1 && fx.every((c) => c.key === KEY_G && c.method === "POST"), `主金鑰只用來換短效金鑰：${JSON.stringify(fx)}`);
+      assert(/Gemini 約/.test(await p.ev(`$("usageNote").textContent`)), "用量要列 Gemini 的費用");
+      await noLeak(p, reqs);
+    });
+  },
+
+  // Gemini 即時轉錄出狀況（#236 review）：正在收音的連線斷掉、某一段一直不回，錄音都要繼續出字，結束時連線都關掉
+  async "client-gemini-live-recover"() {
+    await clientEnv(async ({ page: p, reqs }) => {
+      await vaultFill(p);
+      await p.ev(`vaultEditStart("gemini"); $("vaultKey").value = ${JSON.stringify(KEY_G)}; $("vaultSave").click(); true`);
+      await p.until(`!!vault.secrets.gemini && [...engine.options].some((o) => o.value === "gemini")`, 5000);
+      await p.ev(`engine.value = "gemini"; engine.onchange(); $("ai").checked = false;
+        GEMINI_TURN_MIN_MS = 400; GEMINI_TURN_MAX_MS = 700; GEMINI_FINAL_WAIT_MS = 600; window.__gmLag = 60; window.__gmDropAfter = 12; window.__gmStallTurn = 3; true`);
+      await record(p, 6000);
+      await stopNow(p);
+      await p.until(`!recording && phase === "done" && !asr`, 20000);
+      const fin = await p.ev(`finals.filter((t) => t.text !== "<end>").map((t) => [t.text, t.start])`);
+      const nums = fin.map(([t]) => Number(t.slice(1)));
+      assert(nums.every((n, i) => i === 0 || n > nums[i - 1]), `段落要照順序：${JSON.stringify(fin)}`);
+      assert(!nums.includes(3) && nums.some((n) => n > 3), `沒回的那一段跳過，後面照樣出字：${JSON.stringify(nums)}`);
+      assert(fin.every(([, s], i) => i === 0 || s > fin[i - 1][1]), `時間要往後：${JSON.stringify(fin)}`);
+      const gm = JSON.parse(await p.ev(`JSON.stringify(__asr.gm.map((g) => ({ dropped: !!g.dropped, closed: g.readyState === 3, turns: g.turns })))`));
+      assert(gm.some((g) => g.dropped), "要真的有一條斷掉");
+      assert(gm.length >= 4, `斷線與卡住的連線都要換新的：${gm.length}`);
+      assert(gm.every((g) => g.closed), `結束後所有連線都關掉：${JSON.stringify(gm)}`);
+      await noLeak(p, reqs);
+    });
+  },
+
+  // 費用跟著暫存（#238 review）：Soniox 錄一段、重新整理後接回、再接續錄，前面那段的費用不能不見；
+  // Gemini 匯入有一段用量不完整時，改照長度估、不照 token（不會少算）
+  async "client-cost-resume"() {
+    await clientEnv(async ({ page: p }) => {
+      await vaultFill(p);
+      await p.ev(`engine.value = "soniox"; engine.onchange(); $("ai").checked = false; true`);
+      await record(p, 2500);
+      await stopNow(p);
+      await p.until(`!recording && phase === "done" && !asr`, 20000);
+      const first = await p.ev(`asrSpend.get("soniox:live")`);
+      assert(first > 1500, `第一段要記到 Soniox 的用量：${first}`);
+      // 再記一筆 Azure（像中途換過服務）：舊暫存的補估算不出這筆，接回後還在才代表真的存進暫存
+      await p.ev(`spendAdd("azure", "live", 120000); putDraftMeta("done"); true`);
+      await sleep(1500);   // 等暫存送完
+      await p.go();
+      await p.until(`document.querySelectorAll("#recentList li").length > 0`, 10000);
+      await p.ev(`[...document.querySelectorAll("#recentList .btn")].find((b) => b.textContent === "開啟").click(); true`);
+      await p.until(`finals.length > 0 && !!draftId && phase === "done"`, 10000);
+      assert(Math.abs(await p.ev(`asrSpend.get("soniox:live")`) - first) < 50 && await p.ev(`asrSpend.get("azure:live")`) === 120000, "接回時要還原暫存記的各家用量");
+      assert(/Azure 約 US\$/.test(await p.ev(`$("usageNote").textContent`)), "換過的那家也要列出來");
+      assert(/Soniox 約 US\$/.test(await p.ev(`$("usageNote").textContent`)), "接回的場次也要有金額");
+      await p.until(`keyMode === "client" && !$("vaultLocked").hidden`, 10000);
+      await p.ev(`$("vaultPass").value = ${JSON.stringify(PASS)}; $("vaultUnlock").click(); true`);
+      await p.until(`!$("vaultOpenBox").hidden`, 20000);
+      await p.ev(`engine.value = "soniox"; engine.onchange(); $("contBtn").click(); true`);
+      await p.until("recording", 20000);
+      await sleep(2500);
+      await stopNow(p);
+      await p.until(`!recording && phase === "done" && !asr`, 20000);
+      const both = await p.ev(`asrSpend.get("soniox:live")`);
+      assert(both > first + 1500, `接續錄的要加在前面那段上：${first} → ${both}`);
+      assert(new RegExp(`Soniox 即時：${(both / 60000).toFixed(1)} 分鐘`).test(await p.ev(`$("usageNote").title`)), "金額照兩段加起來算");
+    });
+  },
+
+  async "client-import-gemini-partial-usage"() {
+    await clientEnv(async ({ page: p, reqs }) => {
+      await vaultFill(p);
+      await p.ev(`vaultEditStart("gemini"); $("vaultKey").value = ${JSON.stringify(KEY_G)}; $("vaultSave").click(); true`);
+      await p.until(`!!vault.secrets.gemini && [...engine.options].some((o) => o.value === "gemini")`, 5000);
+      await p.ev(`engine.value = "gemini"; engine.onchange(); FILE_PART_MS = 60000; $("ai").checked = false; window.__fxDelay = 50; window.__fxPartialUsage = true; true`);
+      await dropWav(p, "a.wav", 130);
+      await p.until(`phase === "done"`, 60000);
+      const basis = await p.ev(`$("usageNote").title`);
+      assert(/Gemini 匯入：[\d.]+ 分鐘 × 每小時 US\$0\.3/.test(basis) && !/token ×/.test(basis), `用量不完整時要照長度估：${basis}`);
+      await noLeak(p, reqs);
+    });
+  },
+
+  // Groq 匯入（#231）：OpenAI 相容格式，每句一筆、不分講者；只有一段時不必分段標記
+  async "client-import-groq"() {
+    await clientEnv(async ({ page: p, work, reqs }) => {
+      await vaultFill(p);
+      await p.ev(`vaultEditStart("groq"); $("vaultKey").value = ${JSON.stringify(KEY_Q)}; $("vaultSave").click(); true`);
+      await p.until(`!!vault.secrets.groq`, 5000);
+      await p.until(`[...engine.options].some((o) => o.value === "groq")`, 5000);
+      // Groq 只能匯入檔案（沒有即時串流）：選了就不能開始現場錄音
+      await p.ev(`engine.value = "groq"; engine.onchange(); $("ai").checked = false; true`);
+      assert(/只能匯入檔案/.test(await p.ev(`$("engineNote").textContent`)), "引擎說明要講只能匯入檔案");
+      await p.ev(`$("btn").click(); true`);
+      await p.until(`/只能匯入檔案/.test($("status").textContent) && $("status").className === "err" && !recording`, 5000);
+      await dropWav(p, "a.wav", 5);
+      await p.until(`phase === "done"`, 30000);
+      const fx = JSON.parse(await p.ev(`JSON.stringify(__fx)`));
+      const tr = fx.calls.filter((c) => c.url.endsWith("/audio/transcriptions"));
+      assert(tr.length === 1 && tr[0].key === "Bearer " + KEY_Q, `Groq 轉一次、用保管箱的金鑰：${JSON.stringify(tr)}`);
+      const f = tr[0].form;
+      assert(f.model === "whisper-large-v3" && f.response_format === "verbose_json" && f.language === "zh" && f.name === "meeting.m4a" && f.size > 1000
+        && /繁體中文/.test(f.prompt), `Groq 參數不對：${JSON.stringify(f)}`);
+      const text = await p.ev(`finals.filter((t) => t.text !== "<end>").map((t) => t.text).join("")`);
+      assert(text === "今天討論 written expression, and more.下週再談。", `每句接起來、英文之間補空格、空白句丟掉：${JSON.stringify(text)}`);
+      assert(!(await p.ev(`finals.some((t) => t.speaker)`)), "Whisper 不分講者");
+      assert(/Groq 約 US\$/.test(await p.ev(`$("usageNote").textContent`)), "Groq 也要有金額（#238）");
+      // 舊暫存（#238 之前，沒有記各家用量）接回時也要有金額：Groq 只能匯入，照匯入價格估（#239 review）
+      await sleep(1500);   // 等暫存送完，再把 meta.json 改回舊格式（拿掉 asr_spend、asr_tokens）
+      const metas = [];
+      const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const x = path.join(d, f.name); if (f.isDirectory()) walk(x); else if (f.name === "meta.json") metas.push(x); } };
+      walk(work);
+      const old = metas.filter((f) => "asr_spend" in JSON.parse(fs.readFileSync(f, "utf8")));
+      assert(old.length === 1, `應該只有這場的暫存記了用量：${metas.length}／${old.length}`);
+      const m = JSON.parse(fs.readFileSync(old[0], "utf8"));
+      delete m.asr_spend; delete m.asr_tokens;
+      fs.writeFileSync(old[0], JSON.stringify(m));
+      await p.go();
+      await p.until(`document.querySelectorAll("#recentList li").length > 0`, 10000);
+      await p.ev(`[...document.querySelectorAll("#recentList .btn")].find((b) => b.textContent === "開啟").click(); true`);
+      await p.until(`!!draftId && phase === "done"`, 10000);
+      assert(/Groq 約 US\$/.test(await p.ev(`$("usageNote").textContent`)) && /Groq 匯入：/.test(await p.ev(`$("usageNote").title`)),
+        `舊的 Groq 匯入暫存要照匯入價格估：${await p.ev(`$("usageNote").textContent`)}`);
       await noLeak(p, reqs);
     });
   },

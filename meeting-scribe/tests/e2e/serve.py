@@ -77,7 +77,7 @@ def do_get(self):
 
 
 server.Handler.do_GET = do_get
-server.asr_python = lambda: Path(sys.executable)
+server.asr_python = lambda engine="cohere": Path(sys.executable)
 server.ASR_WORKER.command = FAKE
 fake_claude = [sys.executable, str(ROOT / "tests" / "fake_claude.py")]
 server.claude_command = lambda *a, **k: fake_claude

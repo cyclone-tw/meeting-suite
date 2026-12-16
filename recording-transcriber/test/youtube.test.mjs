@@ -116,6 +116,27 @@ test("a resumable upload continues from where Google says it stopped after a dro
   assert.equal(CHUNK % (256 * 1024), 0, "續傳每一塊要是 256 KiB 的倍數");
 });
 
+test("a 308 whose empty body is cut off mid-read still counts as progress", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-yt-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "v.mp4");
+  const data = Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz");
+  fs.writeFileSync(file, data);
+  const got = [];
+  // Node 的 fetch 在 Google 切掉連線時，讀內容會丟 "terminated"；狀態碼和 Range 標頭已經收到了
+  const cut = () => new ReadableStream({ pull(c) { c.error(new TypeError("terminated")); } });
+  const fetch = async (url, init) => {
+    if (init.method === "POST") return new Response("", { status: 200, headers: { Location: "https://upload.example/s" } });
+    const [a, b] = init.headers["Content-Range"].match(/bytes (\d+)-(\d+)/).slice(1).map(Number);
+    got.push(Buffer.from(init.body));
+    if (b + 1 === data.length) return Response.json({ id: "VID" });
+    return new Response(cut(), { status: 308, headers: { Range: `bytes=0-${b}` } });
+  };
+  const video = await uploadVideo({ fetch, getToken: async () => "t", file, meta: {}, chunk: 8, backoffMs: 1 });
+  assert.equal(video.id, "VID");
+  assert.deepEqual(Buffer.concat(got), data, "每一塊照順序送一次，不因讀不到內容就重來或放棄");
+});
+
 test("an upload stops when cancelled and gives up after repeated failures", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-yt-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

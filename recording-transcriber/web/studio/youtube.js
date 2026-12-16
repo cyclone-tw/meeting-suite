@@ -11,8 +11,9 @@ const PRIVACY_LABEL = { private: _("私人"), unlisted: _("不公開"), public: 
 const SUBS_LABEL = { cc: _("CC 字幕"), burned: _("燒在畫面上") };
 async function loadYt() { ytSettings = await api("/api/youtube"); return ytSettings; }
 async function openSettings() {
-  try { await loadYt(); } catch (e) { showAlert(e.message); return; }
+  try { await Promise.all([loadYt(), loadAsr()]); } catch (e) { showAlert(e.message); return; }
   renderSettings();
+  renderAsr();
   if (!$("#setDlg").open) $("#setDlg").showModal();
 }
 function channelDefaultsForm(c) {
@@ -48,7 +49,7 @@ function renderSettings() {
       <div class="ch-head">${c.thumb ? `<img src="${esc(c.thumb)}" alt="" referrerpolicy="no-referrer">` : '<span class="ch-ph"></span>'}
         <span class="ch-name">${esc(c.title)}</span>
         ${c.id === y.default_channel ? `<span class="badge">${_("預設")}</span>` : ""}
-        ${c.connected ? "" : `<span class="badge warn">${_("授權失效，要重新連結")}</span>`}
+        ${c.connected ? "" : `<span class="badge warn">${_("授權失效，要重新連結")}</span><button class="btn sm solid" data-act="reconnect">${_("重新連結")}</button>`}
         ${c.id === y.default_channel ? "" : `<button class="btn sm ghost" data-act="default">${_("設為預設")}</button>`}
         <button class="btn sm ghost" data-act="edit">${_("預設值…")}</button>
         <button class="btn sm ghost" data-act="remove">${_("移除")}</button>
@@ -72,7 +73,7 @@ async function loadDefaultPlaylists(cid) {
 }
 $("#settingsBtn").onclick = openSettings;
 $("#setClose").onclick = () => $("#setDlg").close();
-$("#setDlg").addEventListener("close", () => { clearTimeout(ytConnectTimer); ytEditing = ""; $("#ytConnectNote").hidden = true; });
+$("#setDlg").addEventListener("close", () => { clearTimeout(ytConnectTimer); ytEditing = ""; $("#ytConnectNote").hidden = true; asrEditDone(); });
 $("#ytGuide").onclick = () => post("/api/youtube/guide").catch((e) => showAlert(e.message));
 $("#ytPick").onclick = $("#ytRepick").onclick = () => { $("#ytFile").value = ""; $("#ytFile").click(); };
 $("#ytFile").onchange = async () => {
@@ -97,12 +98,15 @@ $("#ytClientRemove").onclick = async (e) => {
   removeArmed = "";
   try { ytSettings = await post("/api/youtube/client/remove"); renderSettings(); } catch (err) { showAlert(err.message); }
 };
-$("#ytConnect").onclick = async () => {
+// 連結頻道：want 是要重新連結的那個頻道（#217，授權失效的那一列或上傳視窗按的），結果要說清楚是不是它
+async function startConnect(want = "") {
   try {
     const r = await post("/api/youtube/connect");
     $("#ytConnectLink").href = r.url;
     $("#ytConnectNote").hidden = false;
   } catch (e) { showAlert(e.message); return; }
+  const wanted = want ? ytSettings.channels.find((c) => c.id === want) : null;
+  if (wanted) toast(_("在 Google 的畫面選「{ch}」，再按「允許」。", { ch: esc(wanted.title) }), [], 10000);
   // 授權在另一個分頁完成：這裡每 2 秒看一次，頻道出現或授權恢復就更新（最多等 10 分鐘）
   const before = JSON.stringify(ytSettings.channels.map((c) => [c.id, c.connected]));
   const started = Date.now();
@@ -114,14 +118,18 @@ $("#ytConnect").onclick = async () => {
       if (JSON.stringify(ytSettings.channels.map((c) => [c.id, c.connected])) !== before) {
         $("#ytConnectNote").hidden = true;
         renderSettings();
-        toast(_("頻道連結好了。"), [], 4000);
+        const now = wanted && ytSettings.channels.find((c) => c.id === want);
+        if (!wanted) toast(_("頻道連結好了。"), [], 4000);
+        else if (now?.connected) toast(_("「{ch}」重新連結好了。", { ch: esc(now.title) }), [], 5000);
+        else toast(_("連結的是另一個頻道，「{ch}」還是授權失效。請再按一次「重新連結」，在 Google 的畫面選「{ch}」。", { ch: esc(wanted.title) }), [], 15000);
         return;
       }
     } catch { /* 下一輪再試 */ }
     ytConnectTimer = setTimeout(tick, 2000);
   };
   ytConnectTimer = setTimeout(tick, 2000);
-};
+}
+$("#ytConnect").onclick = () => startConnect();
 $("#ytChannels").onclick = async (e) => {
   const li = e.target.closest("[data-ch]");
   if (!li) return;
@@ -131,6 +139,7 @@ $("#ytChannels").onclick = async (e) => {
   const act = e.target.closest("[data-act]")?.dataset.act;
   try {
     if (act === "default") { ytSettings = await post(`/api/youtube/channels/${encodeURIComponent(cid)}/default`); renderSettings(); }
+    if (act === "reconnect") { await startConnect(cid); return; }
     if (act === "edit") { ytEditing = ytEditing === cid ? "" : cid; renderSettings(); }
     if (act === "cancel") { ytEditing = ""; renderSettings(); }
     if (act === "remove") {
@@ -191,14 +200,42 @@ function applyChannelDefaults(c) {
 }
 async function loadUploadPlaylists(cid, want) {
   const sel = $("#ytPlaylist");
+  $("#ytPlaylistNote").hidden = true;
   sel.innerHTML = `<option value="">${_("不加入播放清單")}</option>${want ? `<option value="${esc(want)}" selected>${_("讀取中…")}</option>` : ""}`;
+  if (!ytSettings.channels.find((c) => c.id === cid)?.connected) return;   // 授權失效的不讀，提示在 ytAuthState
   try {
     const { items } = await api(`/api/youtube/channels/${encodeURIComponent(cid)}/playlists`);
     if ($("#ytChannel").value !== cid) return;
     sel.innerHTML = `<option value="">${_("不加入播放清單")}</option>` + items.map((x) => `<option value="${esc(x.id)}"${x.id === want ? " selected" : ""}>${esc(x.title)}</option>`).join("");
-  } catch {
+  } catch (e) {
+    if ($("#ytChannel").value !== cid) return;
     if (want) sel.innerHTML = `<option value="">${_("不加入播放清單")}</option><option value="${esc(want)}" selected>${_("（讀不到播放清單名稱）")}</option>`;
+    // 授權失效（#217）：直接在視窗裡說；其他錯誤（網路、額度）也說一行，不要靜默
+    if (e.reauth) { ytMarkReauth(e.reauth); return; }
+    $("#ytPlaylistNote").textContent = _("讀不到播放清單：{msg}", { msg: e.message });
+    $("#ytPlaylistNote").hidden = false;
   }
+}
+function ytChannelOptions() {
+  $("#ytChannel").innerHTML = ytSettings.channels.map((c) => `<option value="${esc(c.id)}"${c.connected ? "" : " disabled"}>${esc(c.title)}${c.connected ? "" : _("（授權失效，到設定重新連結）")}</option>`).join("");
+}
+// 選的頻道授權失效（#217）：說是哪一個、上傳鍵停用，給「重新連結這個頻道」
+function ytAuthState() {
+  const c = ytChannelObj();
+  const bad = Boolean(c && !c.connected);
+  $("#ytAuth").hidden = !bad;
+  if (bad) $("#ytAuthText").textContent = _("「{ch}」的 YouTube 授權失效了（可能被取消或過期），要重新連結才能上傳。", { ch: c.title });
+  $("#ytStart").disabled = !c || bad;
+}
+// 讀播放清單或上傳時才發現授權失效：標起來、選單重畫（選的頻道不換，免得傳錯頻道）
+function ytMarkReauth(cid) {
+  const c = ytSettings?.channels.find((x) => x.id === cid);
+  if (!c) return;
+  c.connected = false;
+  const keep = $("#ytChannel").value;
+  ytChannelOptions();
+  $("#ytChannel").value = keep;
+  ytAuthState();
 }
 function ytCounts() {
   const t = [...$("#ytTitle").value.trim()].length, b = utf8Len($("#ytDesc").value);
@@ -235,14 +272,21 @@ async function openYoutube() {
   $("#ytCancel").hidden = true;
   if (usable.length) {
     const last = state.p.youtube;
-    $("#ytChannel").innerHTML = usable.map((c) => `<option value="${esc(c.id)}"${c.connected ? "" : " disabled"}>${esc(c.title)}${c.connected ? "" : _("（授權失效，到設定重新連結）")}</option>`).join("");
-    const pick = [last?.channel, ytSettings.default_channel, ...usable.map((c) => c.id)].find((id) => usable.some((c) => c.id === id && c.connected));
-    if (pick) $("#ytChannel").value = pick;
-    $("#ytStart").disabled = !pick;
-    // 名稱：上次上傳用的和 AI 建議的（#46）取比較新的那個；都沒有才用檔名
+    ytChannelOptions();
+    // 先挑授權正常的；全部失效時還是選預設的那一個，提示才說得出是哪個頻道（#217）
+    const pick = [last?.channel, ytSettings.default_channel, ...usable.map((c) => c.id)].find((id) => usable.some((c) => c.id === id && c.connected))
+      || [ytSettings.default_channel, usable[0].id].find((id) => usable.some((c) => c.id === id));
+    $("#ytChannel").value = pick;
+    ytAuthState();
+    // 名稱：使用者改的專案標題（#235）、上次上傳用的、AI 建議的（#46）取最新的那個；都沒有才用檔名
     const sug = state.p.youtube_suggest;
-    const sugNewer = sug?.title && (!last?.title || Date.parse(sug.created || 0) > Date.parse(last.started || 0));
-    $("#ytTitle").value = (sugNewer ? sug.title : last?.title) || state.p.name;
+    const at = (t) => Date.parse(t || 0) || 0;
+    const picks = [
+      state.p.title_set && { title: state.p.title, at: at(state.p.title_at) },
+      last?.title && { title: last.title, at: at(last.started) },
+      sug?.title && { title: sug.title, at: at(sug.created) },
+    ].filter(Boolean).sort((a, b) => b.at - a.at);
+    $("#ytTitle").value = picks[0]?.title || state.p.name;
     const plain = Boolean(state.p.plain);   // 不要字幕（#158）：不選字幕模式，也不用補 CC
     $("#ytSubsField").hidden = plain;
     $("#ytDesc").value = cutOps.remapDescription(state.desc, state.cuts);
@@ -285,7 +329,14 @@ async function handoffToWiki(force = false, id = state.id) {
 }
 $("#wikiOpen").onclick = () => handoffToWiki();
 $("#ytToSettings").onclick = () => { ytDlg.close(); openSettings(); };
-$("#ytChannel").onchange = () => { const c = ytChannelObj(); if (c) applyChannelDefaults(c); };
+$("#ytChannel").onchange = () => { const c = ytChannelObj(); if (c) applyChannelDefaults(c); ytAuthState(); };
+// 上傳視窗的「重新連結這個頻道」（#217）：到設定、直接開始授權
+$("#ytAuthFix").onclick = async () => {
+  const cid = $("#ytChannel").value;
+  ytDlg.close();
+  await openSettings();
+  await startConnect(cid);
+};
 $("#ytTitle").oninput = ytCounts;
 $("#ytDesc").oninput = ytCounts;
 $("#ytPrivacy").onclick = (e) => {
@@ -327,7 +378,10 @@ $("#ytStart").onclick = async () => {
       subtitles: ytSubsMode, alsoCc: ytSubsMode === "burned" && $("#ytAlsoCc").checked, playlistId: $("#ytPlaylist").value, tags: $("#ytTags").value, categoryId: $("#ytCategory").value, language: $("#ytLang").value.trim(),
       madeForKids: $("#ytKids").checked, notify: $("#ytNotify").checked,
     });
-  } catch (e) { showAlert(e.message); $("#ytStart").disabled = false; return; }
+  } catch (e) {
+    if (e.reauth) { ytMarkReauth(e.reauth); return; }   // 視窗裡已經說了是哪個頻道、怎麼修（#217）
+    showAlert(e.message); $("#ytStart").disabled = false; return;
+  }
   $("#ytStart").disabled = false;
   setTimeout(refreshYt, 300);
 };

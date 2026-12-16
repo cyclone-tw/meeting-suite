@@ -2,7 +2,7 @@
 // 影片上字幕
 //
 //   pnpm run subtitle <影片> [--privacy public|sensitive|student-private]
-//     [--engine soniox|whisper] [--proofreader claude|codex|cursor|grok|pi] [--burn] [--size small|medium|large] [--style box|outline]
+//     [--engine soniox|cohere] [--proofreader claude|codex|cursor|grok|pi] [--burn] [--size small|medium|large] [--style box|outline]
 //     [--terms 詞1,詞2] [--out <資料夾>]
 //     [--remote [--host <ssh 主機>]] [--timeout-minutes 120]
 //
@@ -65,7 +65,7 @@ export function parseArgs(argv) {
   }
   if (!o.video) throw new Error("usage: pnpm run subtitle <video> [--privacy public|sensitive|student-private] [--burn]");
   if (!["public", "sensitive", "student-private"].includes(o.privacy)) throw new Error("--privacy must be public, sensitive or student-private");
-  if (!["soniox", "whisper"].includes(o.engine)) throw new Error("--engine must be soniox or whisper");
+  if (!["soniox", "cohere"].includes(o.engine)) throw new Error(o.engine === "whisper" ? "--engine whisper (local MLX Whisper) was retired (#228); use cohere" : "--engine must be soniox or cohere");
   if (!["small", "medium", "large"].includes(o.size)) throw new Error("--size must be small, medium or large");
   if (!["box", "outline"].includes(o.style)) throw new Error("--style must be box or outline");
   checkProofreader(o.proofreader, o.privacy);
@@ -103,7 +103,7 @@ function runRemote(o, video, out, id, report) {
   const ping = job(o.host, ["ping"]);
   report.remote = { host: o.host, job_id: id };
   if (o.engine === "soniox" && !ping.soniox_key) throw new Error("remote host has no Soniox key");
-  if (o.engine === "whisper" && !ping.mlx_whisper) throw new Error("remote host has no mlx_whisper");
+  if (o.engine === "cohere" && !ping.cohere) throw new Error("remote host has no local Cohere");
   if (o.burn && !ping.ffmpeg_full) throw new Error("remote host has no ffmpeg with libass");
   if (!ping.claude) throw new Error("remote host has no Claude Code");
   const prep = job(o.host, ["prepare", id]);

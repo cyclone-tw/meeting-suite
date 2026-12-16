@@ -19,8 +19,48 @@ const ARCHIVE = path.join(TOOL_ROOT, "scripts", "archive-package.mjs");
 const DEST = "Archive/recording-transcripts/2026/10/2026-10-06--synthetic-talk--rec001";
 const ICLOUD_DEST = "Transcripts/archive/2026/10/2026-10-13--synthetic-talk--rec001";
 
+// A stand-in for the external `drive-put` command: "uploads" by copying into
+// the fake Drive mount under --dest, and prints drive-put's receipts. Knobs:
+// FAKE_DRIVE_PUT_FAIL=<file name> fails that file, FAKE_DRIVE_PUT_DROP=<file
+// name> leaves it out of the receipts, FAKE_DRIVE_PUT_LOG appends each argv.
+const FAKE_DRIVE_PUT = `#!/usr/bin/env node
+const fs = require("fs"), path = require("path"), crypto = require("crypto");
+const args = process.argv.slice(2);
+if (process.env.FAKE_DRIVE_PUT_LOG) fs.appendFileSync(process.env.FAKE_DRIVE_PUT_LOG, JSON.stringify(args) + "\\n");
+const opts = { account: "personal", dest: "", inputs: [] };
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--account") opts.account = args[++i];
+  else if (args[i] === "--dest") opts.dest = args[++i];
+  else opts.inputs.push(args[i]);
+}
+const target = path.join(process.env.CYCLONE_DRIVE_MOUNT, opts.dest);
+const items = [];
+for (const input of opts.inputs) {
+  if (fs.statSync(input).isDirectory()) {
+    const walk = (d, rel) => { for (const n of fs.readdirSync(d).sort()) { const a = path.join(d, n); if (fs.statSync(a).isDirectory()) walk(a, path.join(rel, n)); else if (n !== ".DS_Store") items.push([a, path.join(rel, n)]); } };
+    walk(input, path.basename(input));
+  } else items.push([input, path.basename(input)]);
+}
+let ok = true;
+for (const [file, rel] of items) {
+  const data = fs.readFileSync(file);
+  const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+  const receipt = { file, drive_path: path.join(opts.dest, rel), account: opts.account, size: data.length, sha256 };
+  const to = path.join(target, rel);
+  if (process.env.FAKE_DRIVE_PUT_FAIL === path.basename(file)) { ok = false; receipt.status = "failed"; receipt.error = "backend error"; }
+  else if (fs.existsSync(to) && !fs.readFileSync(to).equals(data)) { ok = false; receipt.status = "failed"; receipt.error = "same name, other content"; }
+  else if (fs.existsSync(to)) receipt.status = "existing";
+  else { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to, data); receipt.status = "uploaded"; }
+  if (process.env.FAKE_DRIVE_PUT_DROP !== path.basename(file)) console.log(JSON.stringify(receipt));
+}
+console.log(JSON.stringify({ summary: true, ok, files: items.length }));
+process.exit(ok ? 0 : 1);
+`;
+
 function setup({ privacy = "public", mount = true, icloud = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "archive-test-"));
+  const drivePut = path.join(root, "drive-put");
+  fs.writeFileSync(drivePut, FAKE_DRIVE_PUT, { mode: 0o755 });
   const drive = path.join(root, "drive");
   if (mount) fs.mkdirSync(path.join(drive, "Archive", "recording-transcripts"), { recursive: true });
   const icloudRoot = path.join(root, "icloud");
@@ -37,7 +77,10 @@ function setup({ privacy = "public", mount = true, icloud = true } = {}) {
     drive,
     icloud: icloudRoot,
     pkg,
-    env: { ...process.env, CYCLONE_DRIVE_MOUNT: drive, CYCLONE_ICLOUD_ROOT: icloudRoot },
+    drivePut,
+    // Drive archives go through the stand-in drive-put unless a test sets
+    // CYCLONE_DRIVE_PUT: "none" to exercise the mounted-folder fallback.
+    env: { ...process.env, CYCLONE_DRIVE_MOUNT: drive, CYCLONE_ICLOUD_ROOT: icloudRoot, CYCLONE_DRIVE_PUT: drivePut },
   };
 }
 
@@ -84,7 +127,7 @@ test("archives to Drive, verifies, then removes the local package", () => {
 test("a verification mismatch keeps the local package and removes the partial Drive copy", () => {
   const ctx = setup();
   const before = snapshot(ctx.pkg);
-  const r = run(ctx, [ctx.pkg, "--dest", DEST], { TRANSCRIPT_ARCHIVE_TEST_CORRUPT: "source/audio.m4a" });
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_PUT: "none", TRANSCRIPT_ARCHIVE_TEST_CORRUPT: "source/audio.m4a" });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /verification failed for source\/audio\.m4a; local package kept/);
   assert.deepEqual(snapshot(ctx.pkg), before, "local package (manifest included) must be untouched");
@@ -95,7 +138,7 @@ test("a copy failure keeps the local package", { skip: process.getuid?.() === 0 
   const ctx = setup();
   const unreadable = path.join(ctx.pkg, "transcripts", "mlx", "transcript.md");
   fs.chmodSync(unreadable, 0o000);
-  const r = run(ctx, [ctx.pkg, "--dest", DEST]);
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_PUT: "none" });
   fs.chmodSync(unreadable, 0o644);
   assert.notEqual(r.status, 0);
   assert.ok(fs.existsSync(path.join(ctx.pkg, "source", "audio.m4a")));
@@ -112,7 +155,7 @@ test("refusals touch nothing", () => {
   ];
   for (const [name, ctx, args, message] of cases) {
     const before = snapshot(ctx.pkg);
-    const r = run(ctx, [ctx.pkg, ...args]);
+    const r = run(ctx, [ctx.pkg, ...args], { CYCLONE_DRIVE_PUT: "none" });
     assert.equal(r.status, 2, name);
     assert.match(r.stderr, message, name);
     assert.deepEqual(snapshot(ctx.pkg), before, `${name}: local package untouched`);
@@ -175,7 +218,7 @@ test("a failure into a pre-existing empty destination leaves it empty again", ()
   const ctx = setup();
   const target = path.join(ctx.drive, DEST);
   fs.mkdirSync(target, { recursive: true });
-  const r = run(ctx, [ctx.pkg, "--dest", DEST], { TRANSCRIPT_ARCHIVE_TEST_CORRUPT: "source/audio.m4a" });
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_PUT: "none", TRANSCRIPT_ARCHIVE_TEST_CORRUPT: "source/audio.m4a" });
   assert.notEqual(r.status, 0);
   assert.deepEqual(fs.readdirSync(target), [], "no leftover subdirectories, so a retry is not refused");
   assert.ok(fs.existsSync(path.join(ctx.pkg, "source", "audio.m4a")));
@@ -184,7 +227,7 @@ test("a failure into a pre-existing empty destination leaves it empty again", ()
 test("if the Drive receipt cannot be written, nothing local is deleted", () => {
   const ctx = setup();
   const before = snapshot(ctx.pkg);
-  const r = run(ctx, [ctx.pkg, "--dest", DEST], { TRANSCRIPT_ARCHIVE_TEST_FAIL_RECEIPT: "1" });
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_PUT: "none", TRANSCRIPT_ARCHIVE_TEST_FAIL_RECEIPT: "1" });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /receipt write failed; local package kept/);
   assert.deepEqual(snapshot(ctx.pkg), before);
@@ -205,10 +248,86 @@ test("a failure updating the final receipt is reported, not thrown, once local i
   const r = run(ctx, [ctx.pkg, "--dest", DEST], { TRANSCRIPT_ARCHIVE_TEST_FAIL_RECEIPT: "final" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(ctx.pkg), false);
-  assert.match(r.stderr, /WARNING: Drive receipt still says local_removed=false/);
+  assert.match(r.stderr, /WARNING: Drive receipt was not uploaded \(the files are verified\)/);
+  assert.equal(fs.existsSync(path.join(ctx.drive, DEST, "archive-receipt.json")), false);
+  assert.equal(JSON.parse(r.stdout).receipt_update_failed, true);
+});
+
+// --- Drive through drive-put ---
+
+test("Drive archives go through drive-put: manifest first, account, receipt after the local package is gone", () => {
+  const ctx = setup();
+  const log = path.join(ctx.root, "drive-put.log");
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { FAKE_DRIVE_PUT_LOG: log });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /through the Drive API \(personal\); Google confirmed size\+sha256; local package removed/);
+  const calls = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(calls.length, 3, "manifest, the rest, then the receipt");
+  assert.deepEqual(calls[0], ["--account", "personal", "--dest", DEST, path.join(fs.realpathSync(ctx.root), "package", "manifest.json")]);
+  assert.ok(!calls[1].some((arg) => arg.endsWith(".cyclone-transcript.lock") || arg.endsWith("manifest.json")));
+  assert.deepEqual(calls[2].map((arg) => path.basename(arg)).slice(4), ["archive-receipt.json"]);
   const receipt = JSON.parse(fs.readFileSync(path.join(ctx.drive, DEST, "archive-receipt.json"), "utf8"));
-  assert.equal(receipt.local_removed, false);
+  assert.equal(receipt.verified_by, "google-drive-api");
+  assert.equal(receipt.local_removed, true);
   assert.equal(receipt.files, 4);
+});
+
+test("drive-put works without the Drive app's folder", () => {
+  const ctx = setup({ mount: false });
+  // archive must not need the mount; the stand-in creates its own folder there
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_MOUNT: path.join(ctx.root, "api-drive") });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(ctx.pkg), false);
+});
+
+test("a drive-put failure keeps the local package and restores its manifest", () => {
+  const ctx = setup();
+  const before = snapshot(ctx.pkg);
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { FAKE_DRIVE_PUT_FAIL: "audio.m4a" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /local package kept \(files already on Drive stay there; re-running with the same --dest resumes\)/);
+  assert.deepEqual(snapshot(ctx.pkg), before);
+});
+
+test("a file drive-put did not report is treated as not uploaded", () => {
+  const ctx = setup();
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { FAKE_DRIVE_PUT_DROP: "captions.vtt" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Google Drive did not confirm source\/captions\.vtt/);
+  assert.ok(fs.existsSync(path.join(ctx.pkg, "source", "captions.vtt")));
+});
+
+test("re-running after a partial drive-put upload resumes into the same destination", () => {
+  const ctx = setup();
+  const first = run(ctx, [ctx.pkg, "--dest", DEST], { FAKE_DRIVE_PUT_FAIL: "audio.m4a" });
+  assert.notEqual(first.status, 0);
+  assert.ok(fs.existsSync(path.join(ctx.drive, DEST, "manifest.json")), "partial upload visible in the Drive folder");
+  const second = run(ctx, [ctx.pkg, "--dest", DEST]);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(fs.existsSync(ctx.pkg), false);
+});
+
+test("another package's folder stops a drive-put run at manifest.json", () => {
+  const ctx = setup();
+  const target = path.join(ctx.drive, DEST);
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, "manifest.json"), JSON.stringify({ package_id: "someone-else" }));
+  const log = path.join(ctx.root, "log");
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { FAKE_DRIVE_PUT_LOG: log });
+  assert.notEqual(r.status, 0);
+  assert.ok(fs.existsSync(path.join(ctx.pkg, "source", "audio.m4a")));
+  assert.deepEqual(fs.readdirSync(target), ["manifest.json"], "nothing else uploaded");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(target, "manifest.json"), "utf8")).package_id, "someone-else");
+});
+
+test("without drive-put a Drive archive is copied to the Drive folder and the local package is kept", () => {
+  const ctx = setup();
+  const r = run(ctx, [ctx.pkg, "--dest", DEST], { CYCLONE_DRIVE_PUT: "none" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /LOCAL PACKAGE LEFT \(drive-put not found; Google has not confirmed the upload/);
+  assert.ok(fs.existsSync(path.join(ctx.pkg, "source", "audio.m4a")), "local package kept");
+  assert.ok(fs.existsSync(path.join(ctx.drive, DEST, "source", "audio.m4a")), "copied into the Drive folder");
+  assert.equal(fs.existsSync(path.join(ctx.pkg, ".cyclone-transcript.lock")), false, "lock released");
 });
 
 // --- iCloud transcript folder ---

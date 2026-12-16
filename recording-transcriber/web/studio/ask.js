@@ -4,6 +4,8 @@
 // 呼叫其他檔的函式要放在事件或函式裡，因為載入當下後面的檔還沒執行。
 // 這個檔：Ask AI 分頁（#171）：問這支影片的內容，答案裡的時間點一下就跳過去播。
 // 回答是 AI 寫的不可信內容：只用 MdView（DOM 組畫面）排版，時間按鈕只收影片長度內的值（lib/ask-ai.mjs findTimes）。
+// 時間（#203）：這個分頁顯示的一律是剪輯後時間（和上傳的影片一致）；跳轉時換回原片時間。
+// 回答裡的時間用那則回答當時的剪輯換算，之後改過剪輯也跳得對，並標出是舊剪輯的時間。
 
 const ask = { id: "", messages: [], templates: [], busy: false, pending: null, tpl: "", hist: [], histAt: -1, draft: "", clearArmed: 0, poll: 0,
   src: { agent: "claude", web: false, wiki: "off" } };   // 外部來源能不能用（#192，伺服器給）
@@ -18,6 +20,7 @@ const ASK_TPL = {
   actions: { label: _("行動清單"), desc: _("把講者的建議整理成看完就能做的事"), text: _("請把講者的建議整理成行動清單。") },
   vocab: { label: _("高階單字 20 個"), desc: _("外語片：B2 以上的單字，附原句和時間"), text: _("請從字幕挑 20 個最值得學的高階單字。") },
 };
+const askEdited = (ms) => askOps.editedMs(ms, state.cuts || []);   // 原片時間 → 現在剪輯後的時間
 const ASK_STARTERS = [_("這支影片的重點是什麼？"), _("目前這一段在講什麼？"), _("有哪些關鍵概念或操作步驟？"), _("根據內容整理三個常見問題並回答。")];
 
 // 編輯頁打開時（showEditor 呼叫）：換成這支影片的對話
@@ -69,18 +72,50 @@ function renderAsk() {
   $("#askTplMenu").innerHTML = ask.templates.filter((k) => ASK_TPL[k]).map((k) => `<button type="button" role="menuitem" data-tpl="${k}"><b>${esc(ASK_TPL[k].label)}</b><span>${esc(ASK_TPL[k].desc)}</span></button>`).join("");
   $("#askTplBtn").disabled = !ask.templates.length;
   renderAskSources();
+  renderAskAgent();
   log.scrollTop = log.scrollHeight;
 }
 
+// 這支影片用的 AI（#244）：只列這台電腦有的；含個資的影片不列可能走中國大陸雲端模型的
+function renderAskAgent() {
+  const sel = $("#askAgent"), cur = state.p?.proofreader || "claude";
+  const tools = home.tools || {};
+  const pii = state.p?.privacy && state.p.privacy !== "public";
+  const names = Object.keys(tools.proofreaders || { [cur]: true });
+  sel.innerHTML = names.map((n) => {
+    const off = n !== cur && (!tools.proofreaders?.[n] || (pii && (tools.chinaCloudProofreaders || []).includes(n)));
+    return `<option value="${esc(n)}"${n === cur ? " selected" : ""}${off ? " disabled" : ""}>${esc(agentLabel(n))}</option>`;
+  }).join("");
+  sel.disabled = ask.busy || Boolean(state.p?.job);
+}
+$("#askAgent").onchange = async (e) => {
+  const id = state.id, who = e.target.value;
+  let r;
+  try { r = await post(`/api/projects/${id}/ai`, { proofreader: who }); } catch (err) {
+    showAlert(err.message);
+    renderAskAgent();
+    return;
+  }
+  if (state.id !== id) return;
+  state.p.proofreader = r.proofreader;
+  if (r.sources) ask.src = r.sources;
+  const who$ = $("#aiWho");
+  if (who$) who$.textContent = agentName(r.proofreader);
+  renderAsk();
+  toast(_("這支影片之後的 AI 功能改用 {who}", { who: esc(agentLabel(r.proofreader)) }));
+};
+
 // 網路搜尋／查 wiki 的開關：不能用就停用、取消勾選，滑鼠移上去說原因（伺服器也會擋）
 function renderAskSources() {
-  const why = ask.src.web ? "" : _("只有校對 agent 是 claude 時能用（這支影片是 {agent}）", { agent: ask.src.agent });
+  const why = ask.src.web ? "" : _("只有 Claude 或 Claude API 能用（這支影片是 {agent}）", { agent: agentName(ask.src.agent) });
   const web = $("#askWeb"), wiki = $("#askWiki");
   web.disabled = ask.busy || !ask.src.web;
   if (!ask.src.web) web.checked = false;
   $("#askWebWrap").title = why || ASK_SRC_TITLE.web;
   $("#askWikiWrap").hidden = ask.src.wiki === "off";
-  const wikiWhy = why || (ask.src.wiki === "missing" ? _("這台電腦找不到 wiki 查詢工具，不能查 wiki") : "");
+  const wikiWhy = ask.src.wiki === "agent" ? _("查 wiki 只有 Claude（訂閱）能用（這支影片是 {agent}）", { agent: agentName(ask.src.agent) })
+    : why || (ask.src.wiki === "missing" ? _("這台電腦沒有 wiki MCP 的認證設定，不能查 wiki")
+    : ask.src.wiki === "bad-setting" ? _("wiki 的設定不能用：請檢查個人設定的 wiki_mcp_url（舊的 wiki_cli 已經不用了）") : "");
   wiki.disabled = ask.busy || Boolean(wikiWhy);
   if (wikiWhy) wiki.checked = false;
   $("#askWikiWrap").title = wikiWhy || ASK_SRC_TITLE.wiki;
@@ -96,8 +131,8 @@ function askBubble(m) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "ask-time";
-    b.dataset.seek = String(m.t_ms);
-    b.textContent = ops.fmtTime(m.t_ms);
+    b.dataset.seek = String(m.t_ms);   // t_ms 是原片時間
+    b.textContent = ops.fmtTime(askEdited(m.t_ms));
     b.title = _("提問時的播放位置：點一下跳回去");
     head.append(b);
   }
@@ -114,6 +149,14 @@ function askBubble(m) {
     const t = document.createElement("span");
     t.className = "badge ask-src";
     t.textContent = label;
+    head.append(t);
+  }
+  // 回答之後又改過剪輯（或是修正前存的原片時間）：時間照樣跳得對，但和現在的影片時間不同，標出來
+  if (m.role !== "user" && !askOps.sameCuts(m.cuts, askOps.packCuts(state.cuts || []))) {
+    const t = document.createElement("span");
+    t.className = "badge warn ask-stale";
+    t.textContent = _("舊剪輯的時間");
+    t.title = _("這則回答之後剪輯改過了，裡面的時間是當時的版本，和現在的影片對不上；點時間仍會跳到正確的畫面。要新的時間請再問一次。");
     head.append(t);
   }
   if (m.role !== "user") {
@@ -138,7 +181,7 @@ function askBubble(m) {
   const body = document.createElement("div");
   if (m.role === "user") { body.className = "ask-text"; body.textContent = m.text; } else if (window.MdView) window.MdView.render(body, m.text, { top: 4 });
   else { body.className = "ask-text"; body.textContent = m.text; }   // 會議轉錄 App 的共用元件不在：照原文
-  if (m.role !== "user") linkTimes(body);
+  if (m.role !== "user") linkTimes(body, m.cuts);
   box.append(body);
   return box;
 }
@@ -146,11 +189,12 @@ function askBubble(m) {
 // 筆記一則最多 NOTE_MAX 字：太長的回答先截掉，讓使用者在編輯框裡自己挑
 const clipNote = (text) => ([...text].length > notesOps.NOTE_MAX ? `${[...text].slice(0, notesOps.NOTE_MAX - 1).join("")}…` : text);
 
-// 回答裡的 [HH:MM:SS]／[MM:SS] 換成可以點的按鈕；程式碼與連結裡的不動
-function linkTimes(node) {
+// 回答裡的 [HH:MM:SS]／[MM:SS] 換成可以點的按鈕；程式碼與連結裡的不動。
+// cuts 是那則回答當時的剪輯：時間是那份剪輯的剪輯後時間，按鈕記換回去的原片時間
+function linkTimes(node, cuts) {
   for (const c of [...node.childNodes]) {
     if (c.nodeType === 3) {
-      const found = askOps.findTimes(c.nodeValue, eDur());
+      const found = askOps.findTimes(c.nodeValue, askOps.answerDuration(cuts, eDur()));
       if (!found.length) continue;
       const frag = document.createDocumentFragment();
       let at = 0;
@@ -159,7 +203,7 @@ function linkTimes(node) {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "ask-time";
-        b.dataset.seek = String(f.ms);
+        b.dataset.seek = String(Math.round(askOps.answerSeek(f.ms, cuts, eDur())));
         b.textContent = f.label;
         b.title = _("跳到 {time} 播放", { time: f.label });
         frag.append(b);
@@ -167,7 +211,7 @@ function linkTimes(node) {
       }
       frag.append(c.nodeValue.slice(at));
       c.replaceWith(frag);
-    } else if (c.nodeType === 1 && !/^(CODE|PRE|A|BUTTON)$/.test(c.tagName)) linkTimes(c);
+    } else if (c.nodeType === 1 && !/^(CODE|PRE|A|BUTTON)$/.test(c.tagName)) linkTimes(c, cuts);
   }
 }
 
@@ -266,6 +310,6 @@ $("#askClear").addEventListener("click", async () => {
 });
 // 「附上目前時間」旁顯示現在的播放位置
 video.addEventListener("timeupdate", () => {
-  const label = _("附上目前時間（{time}）", { time: ops.fmtTime(video.currentTime * 1000) });
+  const label = _("附上目前時間（{time}）", { time: ops.fmtTime(askEdited(video.currentTime * 1000)) });
   if ($("#askTimeLabel").textContent !== label) $("#askTimeLabel").textContent = label;
 });

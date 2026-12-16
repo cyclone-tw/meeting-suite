@@ -1,9 +1,7 @@
 {
-  "profile_version": 2,
+  "profile_version": 3,
   "description": "Generic ASR defaults. Your own values go in ~/.config/recording-transcriber/asr-profile.json, which overrides this file key by key; see config/asr-profile.example.json.",
-  "mlx_model": "mlx-community/whisper-large-v3-mlx",
   "language": "auto",
-  "condition_on_previous_text": false,
   "opencc": {
     "enabled": true,
     "from": "cn",

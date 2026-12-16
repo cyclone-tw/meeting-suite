@@ -21,13 +21,27 @@
 //   5. only then delete the local package and confirm it is gone
 // Any failure before step 5 keeps the local package intact and removes the
 // partial folder this run created.
+//
+// Drive through the API: when a `drive-put` command
+// is available (CYCLONE_DRIVE_PUT, or `drive-put` on PATH; "none" turns it off),
+// a Drive archive is uploaded through the Drive API instead of the mounted Drive
+// folder, and every file is checked against the size and sha256 Google reports.
+// --dest is then a path under My Drive, so archive.drive_mount must be the My
+// Drive folder; archive.drive_account picks "personal" (default) or "school".
+// manifest.json is uploaded alone first, so a destination that belongs to
+// another package stops the run before anything else is uploaded. Only after Google confirms
+// every file is the local package deleted; the receipt is uploaded after that.
+// Without drive-put the package is copied into the mounted folder as before
+// but the local package is KEPT: the Drive app may not have uploaded it yet.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { loadAsrProfile, runtimeIdentity } from "../lib/asr-profile.mjs";
 import { icloudRoot } from "../lib/paths.mjs";
+import { findDrivePut } from "../lib/drive-put.mjs";
 
 // Held for the whole run so nothing can add files between listing and deleting.
 const PACKAGE_LOCK = ".cyclone-transcript.lock";
@@ -179,8 +193,110 @@ function isInsideSyncedFolder(real) {
   return /\/Library\/(CloudStorage|Mobile Documents)\//.test(real);
 }
 
+export { findDrivePut };
+
+function driveAccount(profile = loadAsrProfile().profile) {
+  return profile.archive?.drive_account === "school" ? "school" : "personal";
+}
+
+function runDrivePut(drivePut, account, dest, inputs) {
+  const r = spawnSync(drivePut, ["--account", account, "--dest", dest, ...inputs], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (r.error) throw new Error(`drive-put could not run: ${r.error.message}`);
+  const lines = (r.stdout || "").split("\n").filter(Boolean).map((line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+  const summary = lines.find((line) => line.summary) || null;
+  const receipts = lines.filter((line) => !line.summary);
+  if (r.status !== 0 || !summary?.ok) {
+    const why = (r.stderr || "").trim().split("\n").slice(-3).join(" ");
+    const error = new Error(`drive-put failed (exit ${r.status})${why ? `: ${why}` : ""}`);
+    error.receipts = receipts;
+    throw error;
+  }
+  return { summary, receipts };
+}
+
+function uploadReceiptViaDrivePut(drivePut, account, dest, receipt) {
+  const failOn = process.env.TRANSCRIPT_ARCHIVE_TEST_FAIL_RECEIPT;
+  if (failOn === "1" || failOn === "final") throw new Error("receipt upload failed");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "archive-receipt-"));
+  try {
+    fs.writeFileSync(path.join(dir, ARCHIVE_RECEIPT), JSON.stringify(receipt, null, 2) + "\n");
+    runDrivePut(drivePut, account, dest, [path.join(dir, ARCHIVE_RECEIPT)]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function archiveViaDrivePut({ drivePut, pkg, dest, root, files, lock, manifestFile, originalManifest }) {
+  const account = driveAccount();
+  const entries = fs.readdirSync(pkg)
+    .filter((name) => name !== PACKAGE_LOCK)
+    .sort((a, b) => (a === "manifest.json" ? -1 : b === "manifest.json" ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  let bytes = 0;
+  try {
+    // manifest.json alone first: drive-put goes on after a failed file, so a
+    // separate call is what stops at another package's folder before the rest.
+    const first = runDrivePut(drivePut, account, dest, [path.join(pkg, entries[0])]);
+    const rest = entries.length > 1
+      ? runDrivePut(drivePut, account, dest, entries.slice(1).map((name) => path.join(pkg, name)))
+      : { receipts: [] };
+    const receipts = [...first.receipts, ...rest.receipts];
+    const byFile = new Map(receipts.map((receipt) => [receipt.file, receipt]));
+    for (const rel of files) {
+      if (path.basename(rel) === ".DS_Store") continue; // drive-put skips it on purpose
+      const receipt = byFile.get(path.join(pkg, rel));
+      if (!receipt || !["uploaded", "existing"].includes(receipt.status)) {
+        throw new Error(`Google Drive did not confirm ${rel}${receipt?.error ? ` (${receipt.error})` : ""}`);
+      }
+      if (receipt.size !== fs.statSync(path.join(pkg, rel)).size) throw new Error(`size mismatch for ${rel}`);
+      bytes += receipt.size;
+    }
+  } catch (error) {
+    releasePackageLock(lock);
+    fs.writeFileSync(manifestFile, originalManifest);
+    error.message = `${error.message}; local package kept (files already on Drive stay there; re-running with the same --dest resumes)`;
+    throw error;
+  }
+
+  try {
+    fs.rmSync(pkg, { recursive: true, force: false });
+  } finally {
+    releasePackageLock(lock);
+  }
+  const receipt = {
+    archived_at: new Date().toISOString(),
+    host: runtimeIdentity().host,
+    storage: root.storage,
+    [root.pathKey]: dest,
+    files: files.length,
+    bytes,
+    media_included: true,
+    media_skipped: 0,
+    media_skipped_bytes: 0,
+    verified: "size+sha256",
+    verified_by: "google-drive-api",
+    drive_account: account,
+    local_removed: !fs.existsSync(pkg),
+  };
+  try {
+    uploadReceiptViaDrivePut(drivePut, account, dest, receipt);
+  } catch {
+    receipt.receipt_update_failed = true;
+  }
+  return { receipt, root, dest };
+}
+
 export function archivePackage(pkgInput, destInput, { includeMedia: includeMediaFlag = false } = {}) {
   const { dest, root } = validateDest(destInput);
+  const drivePut = root.storage === "google-drive" ? findDrivePut() : "";
   const includeMedia = root.mediaByDefault || includeMediaFlag;
   const pkg = fs.realpathSync(path.resolve(pkgInput));
   if (!fs.statSync(pkg).isDirectory()) throw usageError("package is not a directory");
@@ -191,13 +307,20 @@ export function archivePackage(pkgInput, destInput, { includeMedia: includeMedia
   const originalManifest = fs.readFileSync(manifestFile, "utf8");
   const manifest = JSON.parse(originalManifest);
   const base = root.base();
-  if (!base || !fs.existsSync(base)) {
+  const hasBase = Boolean(base) && fs.existsSync(base);
+  if (!hasBase && !drivePut) {
     // Never create a local stand-in for a missing Drive／iCloud root: it would
     // look archived and then the local package would be deleted.
     throw usageError(root.missing);
   }
-  const target = path.join(base, dest);
-  if (fs.existsSync(target) && fs.readdirSync(target).length > 0) {
+  const target = hasBase ? path.join(base, dest) : "";
+  // With drive-put the mounted folder is optional; when it is there it still
+  // shows (metadata only) whether the destination is already taken. A folder
+  // that already holds a manifest.json is a partial drive-put upload to resume:
+  // drive-put sends manifest.json first and refuses a different one, so another
+  // package's folder still stops the run before anything is uploaded.
+  if (target && fs.existsSync(target) && fs.readdirSync(target).length > 0
+    && !(drivePut && fs.existsSync(path.join(target, "manifest.json")))) {
     throw usageError("destination already exists and is not empty; pick a new recNNN");
   }
   const createdTarget = !fs.existsSync(target);
@@ -230,6 +353,10 @@ export function archivePackage(pkgInput, destInput, { includeMedia: includeMedia
     media_included: includeMedia,
   };
   fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + "\n");
+
+  if (drivePut) {
+    return archiveViaDrivePut({ drivePut, pkg, dest, root, files, lock, manifestFile, originalManifest });
+  }
 
   let bytes = 0;
   let firstReceipt;
@@ -275,6 +402,17 @@ export function archivePackage(pkgInput, destInput, { includeMedia: includeMedia
     throw error;
   }
 
+  if (root.storage === "google-drive") {
+    // No drive-put: the copy sits in the Drive app's folder, and the app may not
+    // have uploaded it yet. Keep the local package.
+    releasePackageLock(lock);
+    return {
+      receipt: { ...firstReceipt, local_kept: "drive-put not found; Google has not confirmed the upload" },
+      root,
+      dest,
+    };
+  }
+
   try {
     fs.rmSync(pkg, { recursive: true, force: false });
   } finally {
@@ -305,12 +443,22 @@ function main() {
     const { receipt, root, dest } = archivePackage(opts.pkg, opts.dest, { includeMedia: opts.includeMedia });
     const mb = (bytes) => (bytes / 1024 / 1024).toFixed(1);
     console.error(
-      `[archive] copied ${receipt.files} file(s) (${mb(receipt.bytes)} MB) to ${root.display(dest)}; verified size+sha256; `
+      `[archive] copied ${receipt.files} file(s) (${mb(receipt.bytes)} MB) to ${root.display(dest)}`
+      + (receipt.verified_by === "google-drive-api"
+        ? ` through the Drive API (${receipt.drive_account}); Google confirmed size+sha256; `
+        : "; verified size+sha256; ")
       + (receipt.media_skipped
         ? `skipped ${receipt.media_skipped} media file(s) (${mb(receipt.media_skipped_bytes)} MB, not archived; --include-media keeps them); `
         : "")
       + (receipt.local_removed ? "local package removed" : "LOCAL PACKAGE LEFT")
-      + (receipt.receipt_update_failed ? `; WARNING: ${root.name} receipt still says local_removed=false` : ""),
+      + (receipt.local_kept
+        ? ` (${receipt.local_kept}; once Google Drive shows the folder uploaded, delete the local package yourself, or put a drive-put command on PATH)`
+        : "")
+      + (receipt.receipt_update_failed
+        ? (receipt.verified_by === "google-drive-api"
+          ? `; WARNING: ${root.name} receipt was not uploaded (the files are verified)`
+          : `; WARNING: ${root.name} receipt still says local_removed=false`)
+        : ""),
     );
     console.log(JSON.stringify(receipt, null, 2));
     process.exit(receipt.local_removed ? 0 : 1);

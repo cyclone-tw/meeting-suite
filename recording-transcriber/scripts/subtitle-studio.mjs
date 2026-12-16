@@ -35,18 +35,23 @@ import { keepSegments, remapCues, remapDescription } from "../lib/cuts.mjs";
 import { thumbnails, waveform } from "../lib/media-preview.mjs";
 import { detectBlack, detectSilence, mergeSuggestions, rangesToSuggestions, suggestFromTranscript } from "../lib/cut-suggest.mjs";
 import { inCloudFolder, realDir } from "./subtitle-cli.mjs";
-import { MAY_USE_CHINA_CLOUD_LLM, checkProofreader, PROOFREADERS, proofreaderAvailable } from "../lib/proofreaders.mjs";
+import { MAY_USE_CHINA_CLOUD_LLM, checkProofreader, PROOFREADERS, proofreaderAvailable, WEB_SEARCH_AGENTS } from "../lib/proofreaders.mjs";
+import { ANTHROPIC_ACCOUNT, anthropicKeyStatus, resolveAnthropicKey, testAnthropicKey } from "../lib/claude-api.mjs";
+import { cohereAvailable } from "../lib/cohere-local.mjs";
 import { addCorrection, addCorrections, correctionsCacheFile, correctionsSummary, meetingScribeUrl, syncCorrections } from "../lib/corrections-sync.mjs";
-import { loadAsrProfile, wikiCli } from "../lib/asr-profile.mjs";
-import { wikiBin } from "../lib/wiki-cli.mjs";
-import { copyToDriveIsolated, driveDisabled, driveWhere, recordingStamp } from "../lib/studio-drive.mjs";
+import { loadAsrProfile, studioPort, wikiSettings } from "../lib/asr-profile.mjs";
+import { wikiHelperMissing } from "../lib/wiki.mjs";
+import { CLIENT_NAME, bearerClient, createStudioTools, ensureMcpToken, fromBrowser, mcpTokenDir, readMcpToken, remoteMcpConfig, serveMcp } from "../lib/studio-mcp.mjs";
+import { applyCorrections, revertCorrections } from "../lib/cue-corrections.mjs";
+import { DRIVE_ACCOUNTS, accountLabel, copyToDriveIsolated, driveApi, driveDisabled, driveFolderName, driveFolderUrl, driveTimeoutMs, driveWhere, recordingStamp } from "../lib/studio-drive.mjs";
+import { runDrivePut } from "../lib/drive-put.mjs";
 import { loadRecapFiles, localBuild } from "../lib/shared-components.mjs";
 import { loadPin, verifyShared } from "../lib/shared-pin.mjs";
 import { cleanMindmapReply, safeMindmapSvg, moduleKey, moduleLabel, recapTranscript, scribeDir, recapKey, recapParagraphs, requestModule, requestModules, requestRecap, resolveModuleOptions } from "../lib/meeting-recap.mjs";
 import { resolveSonioxKey } from "../lib/soniox-async.mjs";
 import { buildCues, cueOptsFor, toSrt } from "../lib/subtitle-text.mjs";
 import { askVideo, describe, nameFixes, suggestShorts } from "../lib/subtitle-ai.mjs";
-import { QUESTION_MAX, askSystemPrompt, askUserPrompt, cleanMessages, cleanSources, sourcesUsed, templateIds } from "../lib/ask-ai.mjs";
+import { QUESTION_MAX, askSystemPrompt, askUserPrompt, cleanMessages, cleanSources, packCuts, sourcesUsed, templateIds } from "../lib/ask-ai.mjs";
 import { FILE_MAX as NOTES_FILE_MAX, NOTE_MAX, NOTES_MAX, cleanNotes, formatNotes, parseNotes } from "../lib/study-notes.mjs";
 import { MAX_ITEMS as MAX_SHORTS, nextN, shortAss, shortCues, shortKeep, shortLayout, validateShorts } from "../lib/shorts.mjs";
 import { icloudRoot } from "../lib/paths.mjs";
@@ -56,9 +61,11 @@ import {
   CATEGORIES, CATEGORY_ORDER, SCOPE, SUBTITLE_MODES, addToPlaylist, authUrl, checkDefaults, exchangeCode, myChannel, myPlaylists, parseClient, pkce, refreshAccess, revoke, uploadCaption, uploadVideo, videoMeta,
 } from "../lib/youtube.mjs";
 import { keychainSecrets, loadSettings, saveSettings, secretAccount } from "../lib/youtube-settings.mjs";
+import { loadAsrPrices, priceOf } from "../lib/asr-prices.mjs";
+import { ENGINES, KEYCHAIN_SERVICE as ASR_SERVICE, PROVIDERS, keyStatus, legacyKeychain, loadAsrSettings, resolveKey, saveAsrSettings, testKey, validKey } from "../lib/asr-providers.mjs";
 import {
   BROWSER_PLAYABLE, VIDEO_EXTENSIONS, forgetRecent, icloudStudioDir, isForeign, isOffline, keepTranslations, loadRecent, markAiCues, parseSrt, projectDirFor, projectId,
-  readProject, rememberRecent, sourceVideo, stateDir, validateCues, validateCuts, validateDescription, writePrivate, writeProject,
+  cleanTitle, readProject, rememberRecent, sourceVideo, stateDir, titleOf, validateCues, validateCuts, validateDescription, writePrivate, writeProject,
 } from "../lib/studio-project.mjs";
 
 const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -93,7 +100,7 @@ const PAGE_ASSETS = new Map([
   ["/studio/libs.mjs", "text/javascript; charset=utf-8"],
   ["/studio/lang-en.js", "text/javascript; charset=utf-8"],
   ["/studio/i18n.js", "text/javascript; charset=utf-8"],
-  ...["common", "home", "player", "timeline", "trim", "editor", "cues", "layout", "ask", "notes", "names", "speakers", "burn", "shorts", "youtube", "recap", "mindmap", "main"]
+  ...["common", "home", "player", "timeline", "trim", "editor", "cues", "layout", "ask", "notes", "names", "speakers", "burn", "shorts", "youtube", "asr", "recap", "mindmap", "main"]
     .map((n) => [`/studio/${n}.js`, "text/javascript; charset=utf-8"]),
 ]);
 
@@ -112,6 +119,9 @@ export const uploadedOwnVideo = (p) => Boolean(p?.youtube?.video_id) && p.youtub
 // 只認「不要字幕」建出來的 { kind: "none", captions: "none" }：網址匯入時影片本身沒有字幕軌也會記 captions: "none"
 // （改用 Soniox 辨識，有字幕），不能當成不要字幕（#173）。頁面用 publicView 的 plain，不自己判斷。
 export const isPlain = (p) => p?.source?.kind === "none" && p?.source?.captions === "none";
+// 還沒做出字幕就停止或失敗的，可以改成「不要字幕」直接剪、直接上傳（#240）。
+// 連結與下載的專案不行：source 記著是哪支影片、能不能一起丟，不能換掉
+export const canSkipSubs = (p) => ["failed", "cancelled"].includes(p?.status) && !p.cues?.length && !isLinked(p) && !p.source?.downloaded;
 // 不要字幕的專案沒有字幕可做的事（POST 的 action）
 const PLAIN_BLOCKED = new Set(["retry", "reprocess", "relayout", "describe", "recap", "module", "mindmap", "names", "speakers", "translate", "subtitle-file", "handoff", "ask"]);
 // YouTube 連結專案（#181）：沒有下載影片，只抓字幕（或只抓音檔轉錄），編輯頁用嵌入播放。
@@ -185,12 +195,62 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
   // 產生的結果先回給頁面，Drive 那行顯示「正在存」；Drive 卡住或寫不進去也不擋工作室，記下原因可以再存一次。
   // 同一個專案一次只存一份，接著排隊
   const driveTasks = new Map();
-  async function runDrive(dir) {
+  // 經 drive-put 存（#235）：整個專案的文字成果一包存到「<dest>/<錄影時間> <標題>」，同名檔換成最新版；
+  // 勾了才連影片一起存。第一次記下資料夾 id，之後用 id 找（改了標題就順便改資料夾名，搬走也找得到）；
+  // 資料夾被刪或丟垃圾桶就照路徑重建一個。換帳號存就是另一個資料夾
+  const DRIVE_TEXT = ["subtitles.srt", "subtitles.zh-TW.srt", "transcript.txt", "youtube-description.md", "summary.md", "notes.md", "ask.json", "project.json", "asr.json", "timing.json"];
+  function drivePackage(dir, p, { video = false } = {}) {
+    const cues = recapCues(p);
+    if (cues.length) writePrivate(path.join(dir, "transcript.txt"), `${recapTranscript(cues)}\n`);   // 逐字稿：剪輯後的時間，和 summary.md 的逐字稿同格式
+    const names = [...DRIVE_TEXT, ...Object.values(p.modules || {}).flatMap((m) => [m.file, ...(m.extra_files || [])])];
+    const files = [...new Set(names.filter((f) => f && path.basename(f) === f).map((f) => path.join(dir, f)))].filter((f) => fs.existsSync(f));
+    if (video && p.video && fs.existsSync(p.video)) files.push(p.video);   // 補過聲音的是那一支（#129）
+    return files;
+  }
+  // 每個帳號各記一個資料夾（drive.folders）：換帳號存再換回來，還是找得到原本那個（#235 review）；
+  // 個人設定的 dest 改了就不沿用舊的 id，在新的位置另建
+  async function runDriveApi(dir, p, api, { account, video = false } = {}) {
+    const { pending, ...last } = p.drive?.api ? p.drive : {};
+    const acct = DRIVE_ACCOUNTS.includes(account) ? account : DRIVE_ACCOUNTS.includes(last.account) ? last.account : api.account;
+    const name = driveFolderName(titleOf(p), recordingStamp(p.name, sourceVideo(p)));
+    const mine = last.account === acct ? last : null;
+    const known = [mine, last.folders?.[acct]].find((x) => x?.folder_id && (x.dest || api.dest) === api.dest) || null;
+    try {
+      const files = drivePackage(dir, p, { video });
+      const timeoutMs = driveTimeoutMs(files.reduce((n, f) => n + fileBytes(f), 0));
+      const base = ["--account", acct, "--replace"];
+      let r = known ? await d.drivePut(api.bin, [...base, "--dest-id", known.folder_id, "--name", name, ...files], { timeoutMs }) : null;
+      if (!r || r.summary?.folder_missing) r = await d.drivePut(api.bin, [...base, "--dest", `${api.dest}/${name}`, ...files], { timeoutMs });
+      if (!r.summary?.ok) {
+        const bad = r.receipts.find((x) => x.status === "failed");
+        throw new Error(bad?.error || r.why || "drive-put 沒有成功");
+      }
+      const now = new Date().toISOString();
+      const folderId = r.summary.folder_id || known?.folder_id || "";
+      return { api: true, account: acct, dest: api.dest, folder: name, folder_id: folderId,
+        files: files.filter((f) => f !== p.video).map((f) => path.basename(f)), saved: now, ...(video ? { video_saved: now } : mine?.video_saved ? { video_saved: mine.video_saved } : {}),
+        folders: { ...(last.folders || {}), ...(last.account && last.folder_id ? { [last.account]: { folder_id: last.folder_id, folder: last.folder, dest: last.dest } } : {}), [acct]: { folder_id: folderId, folder: name, dest: api.dest } } };
+    } catch (e) {
+      logError(`[studio] drive save failed: ${errText(e, 200)}`);
+      // 沒存成：記錄還是上次存成功的那份，加上這次的原因
+      const failed = { error: errText(e, 200), failed: new Date().toISOString() };
+      return last.api ? { ...last, ...failed } : { api: true, account: acct, dest: api.dest, folder: name, ...failed };
+    }
+  }
+  async function runDrive(dir, opt = {}) {
     const p = readProject(dir);
+    const api = d.driveApi();
+    if (api) {
+      const drive = await runDriveApi(dir, p, api, opt);
+      const latest = readProject(dir);   // 存 Drive 的時候可能有人改了字：只換 drive
+      latest.drive = drive;
+      save(dir, latest);
+      return drive;
+    }
     const files = [...(p.recap ? [path.join(dir, "summary.md")] : []), ...Object.values(p.modules || {}).flatMap((m) => [m.file, ...(m.extra_files || [])].map((f) => path.join(dir, f)))];
     let drive;
     try {
-      const r = await d.driveCopy({ override: env.CYCLONE_STUDIO_DRIVE_DIR, profile: loadAsrProfile().profile.studio_drive || {}, home: os.homedir(), existing: p.drive?.folder, name: p.name, stamp: recordingStamp(p.name, sourceVideo(p)), files });
+      const r = await d.driveCopy({ override: env.CYCLONE_STUDIO_DRIVE_DIR, profile: loadAsrProfile().profile.studio_drive || {}, home: os.homedir(), existing: p.drive?.folder, name: titleOf(p), stamp: recordingStamp(p.name, sourceVideo(p)), files });   // 資料夾名用標題（#235），時間照舊看檔名
       drive = { root: r.root, folder: r.folder, files: r.files, saved: new Date().toISOString() };
     } catch (e) {
       logError(`[studio] drive save failed: ${errText(e, 200)}`);
@@ -203,8 +263,8 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     return drive;
   }
   // 排一次存檔；回傳完成的 promise（自動存不用等，「再存一次」會等）
-  function queueDrive(id, dir) {
-    const t = (driveTasks.get(id) || Promise.resolve()).catch(() => {}).then(() => runDrive(dir));
+  function queueDrive(id, dir, opt = {}) {
+    const t = (driveTasks.get(id) || Promise.resolve()).catch(() => {}).then(() => runDrive(dir, opt));
     driveTasks.set(id, t);
     t.catch(() => {}).finally(() => { if (driveTasks.get(id) === t) driveTasks.delete(id); });
     return t;
@@ -215,12 +275,12 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     thumbnails, waveform, videoDurationMs, detectSilence, detectBlack, suggestFromTranscript, trash, describe,
     suggestShorts, renderShort, videoSize, writeBurnSubtitles, measureAdvances, nameFixes,
     askAgent: (system, prompt, opts) => askVideo(system, prompt, opts),   // Ask AI（#171）
-    // Ask AI 查 wiki（#192、#194）：個人設定填了 wiki 查詢工具才有；工具不在這台就標 missing
+    // Ask AI 查 wiki（#192、#194、#212）：個人設定填了 wiki_mcp_url 才有；{ problem } 是設定不能用（例如還是舊的 wiki_cli），
+    // 這台沒有認證用的 headers helper 就標 missing
     askWiki: () => {
-      const name = wikiCli(loadAsrProfile().profile);
-      if (!name) return null;
-      const bin = wikiBin(name, env);
-      return { name, bin, ...(fs.existsSync(bin) ? {} : { missing: true }) };
+      const w = wikiSettings(loadAsrProfile().profile, env);
+      if (!w || w.problem) return w;
+      return { ...w, ...(wikiHelperMissing(w) ? { missing: true } : {}) };
     },
     // 外語影片與 YouTube 下載（#56）
     fetchInfo, fetchVideo, fetchCaptions, translateCues, prepareFromCaptions, taiwanConverter, downloadDir: () => youtubeDownloadDir(), linkDir: () => youtubeLinkDir(),
@@ -228,7 +288,9 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     hasYtDlp: () => spawnSync("/usr/bin/which", ["yt-dlp"], { encoding: "utf8" }).status === 0,
     // YouTube（#40）：呼叫 Google 用的 fetch、存機密的鑰匙圈、用預設瀏覽器打開授權頁
     // 會後總結（#80）：送到會議轉錄 App 產生，和 App 同一份提示詞
-    driveDisabled: () => driveDisabled(env, loadAsrProfile().profile),
+    driveDisabled: () => !d.driveApi() && driveDisabled(env, loadAsrProfile().profile),
+    driveApi: () => driveApi(env, loadAsrProfile().profile),   // 經 drive-put 存（#235）；null 就照舊複製進 Drive 資料夾
+    drivePut: (bin, args, o) => runDrivePut(bin, args, o),
     // 會後內容的存檔格式是 App 的共用元件 RecapFiles（#116），從這台 meeting-scribe checkout 載入
     recapFiles: () => loadRecapFiles(scribeDir(env), { pin: d.sharedPin() }),
     sharedBuilds: async () => {
@@ -243,7 +305,11 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     // 延伸模組（#88）：清單與產生都由 App 提供，App 加了新模組這裡不用改
     meetingModules: (o = {}) => requestModules({ url: meetingScribeUrl(env), ...o }),
     meetingModule: async (paras, mod, options, o = {}) => requestModule(paras, mod, options, { url: meetingScribeUrl(env), local: await localScribe(), ...o }),
-    youtubeFetch: (...a) => fetch(...a), secrets: keychainSecrets(), openUrl: (u) => spawn("open", [u], { stdio: "ignore", detached: true }).unref(),
+    youtubeFetch: (...a) => fetch(...a), secrets: keychainSecrets(),
+    // 轉錄服務的金鑰（#205）：鑰匙圈 service recording-transcriber，account 是服務 id；測試換成記憶體裡的假的
+    asrSecrets: keychainSecrets(ASR_SERVICE), asrLegacy: legacyKeychain, asrFetch: (...a) => fetch(...a), anthropicFetch: undefined,
+    cohereReady: () => cohereAvailable(),   // 本機 Cohere 裝好了沒（#225）
+    openUrl: (u) => spawn("open", [u], { stdio: "ignore", detached: true }).unref(),
     icloudDir: () => icloudStudioDir(),
     icloudRoot: () => icloudRoot(),
     videoDirs: () => [icloudStudioDir(), path.join(os.homedir(), "Movies"), youtubeDownloadDir(), path.join(os.homedir(), "Desktop"), path.join(os.homedir(), "Downloads")].filter(Boolean),
@@ -294,19 +360,44 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
   const features = () => [handoffEnabled() && "handoff", d.icloudDir() && "icloud", !d.driveDisabled() && "drive"].filter(Boolean).join(" ");
   const html = () => fs.readFileSync(path.join(TOOL_ROOT, "web", "studio.html"), "utf8").replace("__STUDIO_TOKEN__", token).replace("__STUDIO_FEATURES__", features());
 
-  function allowed(req, url) {
+  // 回傳 ""（放行）、"forbidden"（不是這台、跨站、沒帶 token）或 "stale"（同一台的頁面帶了 token 但不是這次啟動的：
+  // 工作室重開過、分頁還開著舊的那一頁，#232）。兩種都拒絕，差別只在給頁面的說明
+  function blocked(req, url) {
     const host = String(req.headers.host || "");
-    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false;
+    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return "forbidden";
     const origin = req.headers.origin;
-    if (origin && origin !== `http://${host}`) return false;
+    if (origin && origin !== `http://${host}`) return "forbidden";
     // 打開頁面本身可以從別處連過來（書籤、擴充功能）；API 一律不接受跨站請求
-    if (!url.pathname.startsWith("/api/")) return true;
-    if (req.headers["sec-fetch-site"] === "cross-site") return false;
+    if (!url.pathname.startsWith("/api/")) return "";
+    if (req.headers["sec-fetch-site"] === "cross-site") return "forbidden";
     // <video> 標籤不能帶標頭，所以影片網址可以用 ?t=。但只收瀏覽器真的在載入媒體的請求（Sec-Fetch-Dest 是瀏覽器自己填的，
     // 頁面的 script 改不了）：fetch、<img>、<script>、整頁導覽或不帶這個標頭的請求，拿到網址也不能用（#165）
     const mediaLoad = ["video", "audio"].includes(String(req.headers["sec-fetch-dest"] || ""));
     const sent = req.headers["x-studio-token"] || (req.method === "GET" && mediaLoad && /\/video$/.test(url.pathname) ? url.searchParams.get("t") : "");
-    return safeEqual(sent, token);
+    if (safeEqual(sent, token)) return "";
+    return req.headers["x-studio-token"] ? "stale" : "forbidden";
+  }
+
+  // ---- MCP 入口（#213）：見 lib/studio-mcp.mjs。token 每次從檔案讀（換了不用重開）；工具轉呼叫自己的 API ----
+  const mcpDir = env.CYCLONE_STUDIO_MCP_DIR || mcpTokenDir(os.homedir());
+  async function selfApi(method, p, body) {
+    const r = await fetch(`http://127.0.0.1:${port}${p}`, { method, headers: { "X-Studio-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: r.status, json: await r.json().catch(() => ({})) };
+  }
+  const mcpTools = new Map();
+  const toolsFor = (client) => {
+    if (!mcpTools.has(client)) mcpTools.set(client, createStudioTools({ api: selfApi, client, log: (m) => console.error(`[studio-mcp] ${client} ${m}`) }));
+    return mcpTools.get(client);
+  };
+  // hosts：這個入口認的 Host（含埠）；clients：認哪幾把 token
+  async function mcpEntry(req, res, { hosts, clients }) {
+    const deny = (status, error) => { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify({ error })); };
+    if (!hosts.includes(String(req.headers.host || "").toLowerCase())) return deny(403, "forbidden");
+    if (fromBrowser(req)) return deny(403, "MCP 不接受瀏覽器的請求");
+    const client = bearerClient(req, new Map(clients.map((c) => [c, readMcpToken(mcpDir, c)])));
+    if (!client) return deny(401, "MCP token 不對");
+    return serveMcp(req, res, { readBody, callTool: toolsFor(client) });
   }
 
   const send = (res, status, body, type = "application/json; charset=utf-8", extra = {}) => {
@@ -316,7 +407,13 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     });
     res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   };
-  const fail = (res, status, msg) => send(res, status, { error: msg });
+  const fail = (res, status, msg, extra = {}) => send(res, status, { ...extra, error: msg });
+  // 選的 AI 不能用：Gemini 是這台沒有金鑰（#223），其他是沒裝程式
+  const agentMissing = (res, who) => (who === "gemini" ? fail(res, 409, "這台沒有 Gemini 金鑰，請到「設定」的轉錄服務加上")
+    : who === "claude-api" ? fail(res, 409, "這台沒有 Anthropic 金鑰，請到「設定」的轉錄服務加上")
+    : fail(res, 409, `${who} 沒有裝在這台電腦`));
+  // 頻道授權失效（#217）：回頻道 id，頁面據此直接說是哪個頻道、給「重新連結」
+  const reauthFail = (res, ch) => fail(res, 409, `「${ch.title}」的授權失效了，請到「設定」重新連結`, { reauth: ch.id });
 
   function readBody(req) {
     return new Promise((resolve, reject) => {
@@ -418,10 +515,19 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
 
   // 「正在存」看有沒有存檔還在排隊（#110）：兩次存檔重疊時，前一次存完不會把後一次的「正在存」洗掉；
   // 工作室中途重開留下的 pending 也不算
+  // 「存到 Drive」視窗要的（#235）：只有經 drive-put 存時才有帳號與影片可選
+  const driveOptions = (p) => {
+    const api = d.driveApi();
+    if (!api) return null;
+    const account = p.drive?.api && DRIVE_ACCOUNTS.includes(p.drive.account) ? p.drive.account : api.account;
+    return { account, accounts: DRIVE_ACCOUNTS.map((a) => ({ id: a, label: accountLabel(a) })), dest: api.dest,
+      folder: driveFolderName(titleOf(p), recordingStamp(p.name, sourceVideo(p))), video_bytes: p.video ? fileBytes(p.video) : 0 };
+  };
   const driveView = (id, dr) => {
     if (!dr) return null;
     const { pending, root, ...rest } = dr;
-    return { ...rest, where: driveWhere(env, loadAsrProfile().profile), ...(driveTasks.has(id) ? { pending: true } : {}) };
+    const where = dr.api ? `${accountLabel(dr.account)}／${dr.dest || ""}` : driveWhere(env, loadAsrProfile().profile);
+    return { ...rest, where, ...(driveTasks.has(id) ? { pending: true } : {}) };
   };
   // ---- Ask AI（#171）：對影片自由提問；對話存在專案資料夾的 ask.json（0600），不動 project.json 的 rev ----
   const asking = new Map();   // 專案 id → { abort }：一支專案同時只問一題
@@ -433,10 +539,12 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
   function readAsk(dir) {
     try { return cleanMessages(JSON.parse(fs.readFileSync(askFile(dir), "utf8")).messages); } catch { return []; }
   }
-  // 頁面的開關：web／wiki 能不能勾。wiki："off" 沒設定（不顯示）、"missing" 找不到 wiki 查詢工具、"ready"
+  // 頁面的開關：web／wiki 能不能勾。wiki："off" 沒設定（不顯示）、"bad-setting" 設定不能用（例如還填著退役的 wiki_cli）、
+  // "missing" 這台沒有 wiki MCP 的認證設定、"ready"
   function askSources(project) {
     const agent = project.proofreader || "claude", w = d.askWiki();
-    return { agent, web: agent === "claude", wiki: !w ? "off" : w.missing ? "missing" : "ready" };
+    // 網路搜尋：claude 與 claude-api；查 wiki 只有 claude（#244），其他的說「agent」讓頁面說原因
+    return { agent, web: WEB_SEARCH_AGENTS.includes(agent), wiki: !w ? "off" : agent !== "claude" ? "agent" : w.problem ? "bad-setting" : w.missing ? "missing" : "ready" };
   }
   async function askRoute(req, res, id, dir, project, action, body) {
     if (action === "ask-stop") {
@@ -469,30 +577,33 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (MAY_USE_CHINA_CLOUD_LLM.includes(who) && project.privacy !== "public") return fail(res, 409, `這支影片標成含個資，不能交給 ${who}；請換一個校對 agent`);
       return fail(res, 409, `這支影片設定的校對 agent（${who}）不能用；請換一個`);
     }
-    if (!proofreaderAvailable(who)) return fail(res, 409, `${who} 沒有裝在這台電腦`);
+    if (!proofreaderAvailable(who)) return agentMissing(res, who);
     // 外部來源（#192）：只有 claude 能用（只開搜尋、wiki 唯讀，見 lib/claude-stream.mjs）；頁面也會停用，這裡再擋一次
     let wiki = null;
-    if (sources.length && who !== "claude") return fail(res, 409, `網路搜尋和查 wiki 只有校對 agent 是 claude 時能用（這支影片是 ${who}）`);
+    if (sources.includes("web") && !WEB_SEARCH_AGENTS.includes(who)) return fail(res, 409, `網路搜尋只有 Claude 或 Claude API 能用（這支影片是 ${who}）`);
+    if (sources.includes("wiki") && who !== "claude") return fail(res, 409, `查 wiki 只有 Claude（訂閱）能用（這支影片是 ${who}）`);
     if (sources.includes("wiki")) {
       wiki = d.askWiki();
-      if (!wiki) return fail(res, 409, "還沒設定 wiki：個人設定 asr-profile.json 要填 wiki_cli");
-      if (wiki.missing) return fail(res, 409, "這台電腦找不到 wiki 查詢工具，不能查 wiki");
+      if (!wiki) return fail(res, 409, "還沒設定 wiki：個人設定 asr-profile.json 要填 wiki_mcp_url");
+      if (wiki.problem) return fail(res, 409, "wiki 的設定不能用：請檢查個人設定的 wiki_mcp_url（舊的 wiki_cli 已經不用了）");
+      if (wiki.missing) return fail(res, 409, "這台電腦沒有 wiki MCP 的認證設定，不能查 wiki");
     }
-    const system = askSystemPrompt({ name: project.name, cues: project.cues, cuts: project.cuts || [], description: project.description || "", foreign });
-    const prompt = askUserPrompt({ question, tMs, history: readAsk(dir), template, foreign, sources });
+    const system = askSystemPrompt({ name: titleOf(project), cues: project.cues, cuts: project.cuts || [], description: project.description || "", foreign });
+    const prompt = askUserPrompt({ question, tMs, history: readAsk(dir), template, foreign, sources, cuts: project.cuts || [] });
+    const cutsNow = packCuts(project.cuts || []);   // 回答裡的時間是這份剪輯的剪輯後時間（#203）
     const ac = new AbortController();
     asking.set(id, { abort: () => ac.abort() });
     const asked = new Date().toISOString();
     try {
       const r = await d.askAgent(system, prompt, { proofreader: who, signal: ac.signal,
-        ...(sources.length ? { sources: { web: sources.includes("web"), wiki: wiki ? { bin: wiki.bin } : null } } : {}) });
+        ...(sources.length ? { sources: { web: sources.includes("web"), wiki: wiki ? { url: wiki.url, helper: wiki.helper } : null } } : {}) });
       if (ac.signal.aborted) return fail(res, 409, "已經停止");
       const text = String(r?.text ?? "").trim();
       if (!text) return fail(res, 502, "AI 沒有回答，請再試一次");
       const at = (x) => (tMs === null ? x : { ...x, t_ms: tMs });
       const used = sourcesUsed(r?.tools);
       const messages = cleanMessages([...readAsk(dir), at({ role: "user", text: question, at: asked, ...(template ? { template } : {}), ...(sources.length ? { sources } : {}) }),
-        at({ role: "assistant", text, at: new Date().toISOString(), ...(used.length ? { sources: used } : {}) })]);
+        at({ role: "assistant", text, at: new Date().toISOString(), ...(used.length ? { sources: used } : {}), ...(cutsNow.length ? { cuts: cutsNow } : {}) })]);
       writePrivate(askFile(dir), `${JSON.stringify({ version: 1, messages }, null, 2)}\n`);
       return send(res, 200, { messages });
     } catch (e) {
@@ -532,9 +643,20 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     try { pr = readProject(dir); } catch { return null; }
     const id = projectId(dir);
     projects.set(id, dir);
-    return { id, status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status };
+    return { id, title: titleOf(pr), plain: isPlain(pr), status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status };
   }
   const markTree = (n) => ({ ...n, videos: n.videos.map((v) => ({ ...v, project: libraryProject(v.path) })), dirs: n.dirs.map(markTree) });
+  // 最近打開過的專案（影片庫左欄、MCP 的 list_projects）
+  function recentProjects() {
+    return loadRecent(env).map((r) => {
+      let pr = null;
+      try { pr = readProject(r.dir); } catch { return null; }
+      const id = projectId(r.dir);
+      projects.set(id, r.dir);
+      return { id, name: pr.name, title: titleOf(pr), plain: isPlain(pr), status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status, link: isLinked(pr), video: sourceVideo(pr), duration_ms: pr.duration_ms || 0, updated: pr.updated };
+    }).filter(Boolean);
+  }
+
   function libraryView() {
     const lib = libraryList();
     const folders = lib.folders.map((f) => {
@@ -555,13 +677,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       collect(f);
     }
     const covered = (v) => listed.has(real(v));
-    const recent = loadRecent(env).map((r) => {
-      let pr = null;
-      try { pr = readProject(r.dir); } catch { return null; }
-      const id = projectId(r.dir);
-      projects.set(id, r.dir);
-      return { id, name: pr.name, status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status, link: isLinked(pr), video: sourceVideo(pr), duration_ms: pr.duration_ms || 0, updated: pr.updated };
-    }).filter(Boolean);
+    const recent = recentProjects();
     return {
       folders, files, broken: Boolean(lib.broken),
       links: recent.filter((x) => x.link).map(({ video, ...x }) => x),
@@ -572,12 +688,29 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
 
   // 「⋯」整理視窗（#39、#75、#184）：只讀這一支——資料夾大小、輸出的影片、下載的影片、上傳狀態
   function manageInfo(id, dir, pr) {
-    return { id, name: pr.name, status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status, privacy: pr.privacy, updated: pr.updated, cues: pr.cues?.length || 0,
+    return { id, name: pr.name, title: titleOf(pr), status: { burn: "burning", upload: "uploading" }[jobs.get(id)?.kind] || pr.status, privacy: pr.privacy, updated: pr.updated, cues: pr.cues?.length || 0,
       bytes: folderBytes(dir), outputs: Object.values(outputsOf(dir, pr)).map((x) => x.file), busy: jobs.has(id), downloaded: Boolean(pr.source?.downloaded), foreign: isForeign(pr),
       recent: loadRecent(env).some((r) => r.dir === dir),
       // 上傳過就能連原始錄影一起丟；還沒掛 CC 的先提醒
       ...(pr.youtube?.video_id && pr.youtube.status === "done" ? { youtube: { url: pr.youtube.url, needs_cc: needsCc(pr.youtube) } } : {}),
-      ...(uploadedOwnVideo(pr) ? { original_bytes: fileBytes(sourceVideo(pr)) } : {}) };
+      ...(uploadedOwnVideo(pr) ? { original_bytes: fileBytes(sourceVideo(pr)) } : {}),
+      // 清掉前先存 Drive（#235）：經 drive-put 存、字幕好了才有；where 是會存到的位置
+      ...(manageDrive(pr) ? { drive: manageDrive(pr) } : {}),
+      // 這支用過或對得上的 Craig zip（#235）：可以一起丟
+      ...(craigZipOf(pr) ? { craig: { file: path.basename(craigZipOf(pr)), bytes: fileBytes(craigZipOf(pr)) } } : {}) };
+  }
+  function manageDrive(pr) {
+    const o = pr.status === "ready" ? driveOptions(pr) : null;
+    if (!o) return null;
+    const label = (o.accounts.find((a) => a.id === o.account) || {}).label || "Drive";
+    return { where: `${label}／${o.dest}/${o.folder}`, saved: pr.drive?.api ? pr.drive.saved || "" : "" };
+  }
+  // 用過的分軌 zip 還在就是它；沒用過就找錄音時間對得上的（和開始處理時同一套找法）。只認 .zip
+  function craigZipOf(pr) {
+    if (isLinked(pr)) return "";
+    const used = pr.speakers?.zip || pr.tracks?.zip || "";
+    const zip = used && fs.existsSync(used) ? used : craigFor(sourceVideo(pr), pr.duration_ms || 0)?.zip || "";
+    return zip && /\.zip$/i.test(zip) && fs.existsSync(zip) ? zip : "";
   }
 
   function publicView(id, dir, p) {
@@ -586,12 +719,12 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     const nowKey = () => (key ??= recapKey(recapParagraphs(recapCues(p))));
     const burned = p.burn?.output && fs.existsSync(path.join(dir, p.burn.output)) ? p.burn.output : "";
     return {
-      id, name: p.name, video: p.video, folder: dir, privacy: p.privacy, proofreader: p.proofreader, size: p.size || "medium", subtitle_style: styleOf(p), plain: isPlain(p),
+      id, name: p.name, title: titleOf(p), title_set: Boolean(p.title), title_at: p.title_at || "", video: p.video, folder: dir, privacy: p.privacy, proofreader: p.proofreader, size: p.size || "medium", subtitle_style: styleOf(p), plain: isPlain(p), can_skip: canSkipSubs(p),
       linked: isLinked(p), embed: isLinked(p) ? { id: p.source.id } : null,
       status: p.status, error: p.error || "", stopped_at: p.status === "cancelled" ? p.stopped_at || "" : "", rev: p.rev, fps: p.fps || 30, duration_ms: p.duration_ms || 0,
       cues: p.status === "ready" ? p.cues : [], cuts: p.cuts || [], suggestions: p.suggestions || null, description: p.description || "", report: p.report || null,
       burn: { ...(p.burn || {}), output: burned }, outputs: outputsOf(dir, p), youtube: p.youtube || null, youtube_suggest: p.youtube_suggest || null, handoff: p.handoff || null, shorts: shortsView(dir, p),
-      recap: p.recap ? { ...p.recap, stale: p.status === "ready" && nowKey() !== p.recap.key } : null, modules: modulesView(p, nowKey), drive: driveView(id, p.drive), updated: p.updated, has_asr: fs.existsSync(asrFile(dir)), has_timing: fs.existsSync(path.join(dir, "timing.json")),
+      recap: p.recap ? { ...p.recap, stale: p.status === "ready" && nowKey() !== p.recap.key } : null, modules: modulesView(p, nowKey), drive: driveView(id, p.drive), drive_options: driveOptions(p), updated: p.updated, has_asr: fs.existsSync(asrFile(dir)), has_timing: fs.existsSync(path.join(dir, "timing.json")),
       lang: p.lang || "zh", foreign: isForeign(p), lang_mode: isForeign(p) ? langModeOf(p) : null, source: p.source || null, translate: p.translate || null,
       tracks: p.tracks ? { file: path.basename(p.tracks.zip), fill: p.tracks.fill, filled: p.tracks.filled || [], error: p.tracks.error || "" } : null,
       speakers: p.speakers ? { file: p.speakers.source, tracks: p.speakers.tracks, counts: p.speakers.counts || null, missing: p.speakers.missing || [] } : null,
@@ -648,13 +781,16 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       // YouTube 連結沒有字幕檔（#182）：辨識結果用影片 id 當快取鍵；沒存過才只抓音檔到工作資料夾（處理完隨資料夾刪掉）
       const cacheId = isLinked(p) && !captions ? `youtube:${p.source.id}` : "";
       let media = p.video;
-      if (cacheId && !d.asrCached(asrCache, { cacheId, lang: p.lang })) {
+      // 用哪家辨識（#205）：專案第一次辨識時記下來，之後重試、重新處理都用同一家，才對得上 asr.json、不重新付費
+      const engine = projectEngine(p, dir);
+      if (!captions) p.asr_engine = engine;
+      if (cacheId && !d.asrCached(asrCache, { cacheId, engine, lang: p.lang })) {
         job.step = "audio";
         media = await d.fetchAudio(p.source.id, work, { signal: ac.signal, onProgress: (x) => { job.progress = x; } });
       }
       const r = captions && fs.existsSync(captions)
         ? await d.prepareFromCaptions({ privacy: p.privacy, proofreader: p.proofreader, lang: p.lang }, { cues: captionCues(p, captions), onStep: (s) => { job.step = s; }, signal: ac.signal })
-        : await d.prepareSubtitles({ video: media, privacy: p.privacy, engine: "soniox", proofreader: p.proofreader, terms: [], keep, durationMs: p.duration_ms, asrCache, lang: p.lang, ...(cacheId ? { cacheId } : {}) },
+        : await d.prepareSubtitles({ video: media, privacy: p.privacy, engine, proofreader: p.proofreader, terms: [], keep, durationMs: p.duration_ms, asrCache, lang: p.lang, ...(cacheId ? { cacheId } : {}) },
           { work, onStep: (s) => { job.step = s; }, signal: ac.signal });
       if (ac.signal.aborted) throw new Error("cancelled");   // 最後一步剛好做完才按停止：照樣算停止
       if (Array.isArray(r.timing)) writePrivate(path.join(dir, "timing.json"), JSON.stringify(r.timing));
@@ -665,7 +801,9 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         cues = l.cues;
         p.speakers = speakersRecord(p.tracks.zip, spk.craig, spk.shown, spk.align, { counts: l.counts, missing: spk.missing });
       }
-      Object.assign(p, { status: "ready", error: "", cues, description: r.description, report: r.report, rev: (p.rev || 0) + 1 });
+      // 第一次做字幕前使用者自己打的說明欄留著（#240，「不要字幕」改成上字幕的）；重新處理照舊換新的
+      const description = !hadCues && String(p.description || "").trim() ? p.description : r.description;
+      Object.assign(p, { status: "ready", error: "", cues, description, report: r.report, rev: (p.rev || 0) + 1 });
       // 外語影片：字幕重新做了，舊的翻譯狀態不算數（接著會自動翻譯）
       if (isForeign(p)) p.translate = null;
       // 說明欄沒寫成功（suggest 是 null）時，舊的名稱與標籤建議也一起清掉，和空白的說明欄一致
@@ -805,7 +943,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       imp.captions = src.kind;
       imp.lang = src.lang;
       const proofreader = "claude", privacy = "public";
-      d.preflight({ privacy, proofreader, engine: src.kind === "author" ? "captions" : "soniox", burn: false });
+      d.preflight({ privacy, proofreader, engine: src.kind === "author" ? "captions" : defaultEngine(), burn: false });
       const home = d.downloadDir();
       fs.mkdirSync(home, { recursive: true });
       // 下載過同一支（檔名有 [影片 id]）就直接用
@@ -874,6 +1012,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       const src = captionSource(info, want);
       imp.captions = src.kind;
       imp.lang = src.lang;
+      if (src.kind !== "author" && noCaptions === "none") throw new Error("這支影片沒有作者上傳的字幕，沒有建專案、也沒有花錢。要改用 YouTube 自動字幕（免費、品質較差）或 Soniox 轉錄（要辨識費），請另外指定");
       if (src.guessed) throw new Error("看不出這支影片說的是哪種語言，請先在網址旁邊選好語言再試一次");
       // 沒有作者字幕（#182）：選了自動字幕就用影片原語言那一軌；不然只抓音檔用 Soniox（建專案後在處理流程裡抓）
       const autoTrack = src.kind === "author" ? "" : autoOrigTrack(info, src.lang);
@@ -881,7 +1020,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       const how = src.kind === "author" ? "author" : noCaptions === "auto" ? "auto" : "soniox";
       imp.captions = how;
       const proofreader = "claude", privacy = "public";
-      d.preflight({ privacy, proofreader, engine: how === "soniox" ? "soniox" : "captions", burn: false });
+      d.preflight({ privacy, proofreader, engine: how === "soniox" ? defaultEngine() : "captions", burn: false });
       const home = d.linkDir();
       fs.mkdirSync(home, { recursive: true });
       const vid = info.id || from.id;
@@ -1116,7 +1255,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (!cues.length) return fail(res, 409, "沒有字幕，挑不出片段");
       const who = project.proofreader || "claude";
       checkProofreader(who, project.privacy);
-      if (!proofreaderAvailable(who)) return fail(res, 409, `${who} 沒有裝在這台電腦`);
+      if (!proofreaderAvailable(who)) return agentMissing(res, who);
       const ac = new AbortController();
       const job = { kind: "shorts", step: "shorts", progress: 0, started: Date.now(), abort: () => ac.abort() };
       job.done = new Promise((r) => { job.finish = r; });
@@ -1333,17 +1472,22 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     downloads.delete(video);
     const id = projectId(video);
     const dir = realDir(projectDirFor(video));
-    let project = null, projectStatus = "";
+    let project = null, projectStatus = "", plain = null;
     if (fs.existsSync(path.join(dir, "project.json"))) {
       project = projectId(dir);
-      try { projectStatus = readProject(dir).status; } catch { /* 讀不到就照一般的說 */ }
+      try {
+        const pr = readProject(dir);
+        projectStatus = pr.status;
+        if (isPlain(pr)) plain = pr;   // 不要字幕的（#240）：這一頁可以改成上字幕，帶著已經剪好的段落
+      } catch { /* 讀不到就照一般的說 */ }
       projects.set(project, dir);
       rememberRecent({ dir, name: path.basename(video, path.extname(video)) }, env);   // 從這裡打開的也進「繼續編輯」
     }
     const ext = path.extname(video).toLowerCase();
     const info = { id, video, name: path.basename(video, ext), size: fs.statSync(video).size, duration_ms: d.videoDurationMs(video), fps: d.ffprobeFps(video), playable: BROWSER_PLAYABLE.has(ext) };
     previews.set(id, info);
-    return { ...info, project, project_status: projectStatus, craig: project ? null : craigFor(video, info.duration_ms), subtitles: project ? [] : nearbySubtitles(video) };
+    return { ...info, project, project_status: projectStatus, ...(plain ? { plain: true, rev: plain.rev, cuts: plain.cuts || [] } : {}),
+      craig: project && !plain ? null : craigFor(video, info.duration_ms), subtitles: project && !plain ? [] : nearbySubtitles(video) };
   }
 
   // 錄音時間對得上這支影片的 Craig zip（#129）；找不到或讀不了就當沒有
@@ -1435,6 +1579,8 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     const own = body.subtitles ? readSubtitleFile(body.subtitles) : null;
     if (own && body.tracks) throw new Error("用字幕檔時不能同時用 Discord 分軌（分軌是替辨識出來的字幕標講者）");
     if (fs.existsSync(path.join(dir, "project.json"))) {
+      // 「不要字幕」改成上字幕（#240）：要明講 addSubtitles，免得只是想打開的人（例如 MCP）意外開始付費辨識
+      if (body.addSubtitles === true) return addSubtitles(id, dir, { video, body, privacy, proofreader, lang, own });
       if (own) throw new Error("這支影片之前做過字幕；要改用字幕檔，先在左欄影片庫按這支旁邊的「⋯」清掉處理資料");
       if (plain) throw new Error("這支影片之前做過字幕；要改用「不要字幕」，先在左欄影片庫按這支旁邊的「⋯」清掉處理資料");
       const p = readProject(dir);
@@ -1466,7 +1612,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       return { id, imported: true };
     }
     if (fs.existsSync(dir) && (!fs.statSync(dir).isDirectory() || fs.readdirSync(dir).length)) throw new Error(`「${path.basename(dir)}」資料夾已經有別的檔案，請先移走`);
-    d.preflight({ privacy, proofreader, engine: own || plain ? "none" : "soniox", burn: false });
+    d.preflight({ privacy, proofreader, engine: own || plain ? "none" : defaultEngine(), burn: false });
     if (tracks) rememberNames(tracks.names, env);   // 下次同一群人自動帶入
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dir, 0o700);
@@ -1482,6 +1628,28 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     save(dir, { ...base, status: "processing" });
     projects.set(id, dir);
     rememberRecent({ dir, name }, env);
+    startJob(id, () => prepareAndTranslate(id, dir));
+    return { id, started: true };
+  }
+
+  // 「不要字幕」的專案改成上字幕（#240）：同一個專案接著做，標題、筆記、說明欄、上傳紀錄都留著，剪輯用頁面送來的。
+  // 檢查都過了才動專案，擋下來時還是原本的無字幕專案
+  function addSubtitles(id, dir, { video, body, privacy, proofreader, lang, own }) {
+    const p = readProject(dir);
+    if (!isPlain(p)) throw new Error("這支影片已經不是「不要字幕」了，請重新打開它");
+    if (jobs.has(id)) throw new Error("這支影片正在輸出或上傳，做完再上字幕");
+    if (body.noSubtitles === true) throw new Error("要上字幕就不能同時選「不要字幕」");
+    const cuts = body.cuts === undefined ? p.cuts || [] : checkedCuts(body.cuts, p.duration_ms);
+    const tracks = checkedTracks(body.tracks);
+    d.preflight({ privacy, proofreader, engine: own ? "none" : projectEngine(p, dir), burn: false });
+    if (tracks) rememberNames(tracks.names, env);
+    const { source: _s, lang: _l, lang_mode: _m, tracks: _t, ...rest } = p;
+    const source = own ? { kind: "file", captions: "file", captions_file: `captions${own.ext}`, file_name: path.basename(own.file) } : null;
+    if (own) writePrivate(path.join(dir, source.captions_file), own.raw);
+    save(dir, { ...rest, video, privacy, proofreader, cuts, status: "processing", error: "", rev: (p.rev || 0) + 1,
+      ...(lang !== "zh" ? { lang, lang_mode: "both" } : {}), ...(tracks ? { tracks } : {}), ...(source ? { source } : {}) });
+    projects.set(id, dir);
+    rememberRecent({ dir, name: p.name }, env);
     startJob(id, () => prepareAndTranslate(id, dir));
     return { id, started: true };
   }
@@ -1517,6 +1685,8 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
   function tools() {
     return {
       soniox: Boolean(resolveSonioxKey()),
+      // 新專案用的辨識引擎與這台有沒有它的金鑰（#205）
+      asr: (() => { const id = defaultEngine(); return { engine: id, label: PROVIDERS[id].label, ready: asrReady(id) }; })(),
       proofreaders: Object.fromEntries(PROOFREADERS.map((n) => [n, proofreaderAvailable(n)])),
       chinaCloudProofreaders: MAY_USE_CHINA_CLOUD_LLM,
       sizes: Object.keys(SUBTITLE_SIZES),
@@ -1526,7 +1696,11 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
 
   async function handle(req, res) {
     const url = new URL(req.url, "http://localhost");
-    if (!allowed(req, url)) return fail(res, 403, "forbidden");
+    // MCP（#213）：不用網頁 token，用 local 那把 MCP token；Host 一樣只認本機
+    if (url.pathname === "/mcp") return mcpEntry(req, res, { hosts: [`127.0.0.1:${port}`, `localhost:${port}`], clients: ["local"] });
+    const no = blocked(req, url);
+    if (no === "stale") return fail(res, 403, "字幕工作室重新啟動過，這個分頁已經失效。請重新整理頁面；分頁失效後做的修改沒有存到，要重做。", { stale: true });
+    if (no) return fail(res, 403, "forbidden");
     const p = url.pathname;
     if (req.method === "GET" && p === "/" && url.searchParams.has("state")) return oauthCallback(res, url);
     if (req.method === "GET" && p === "/") {
@@ -1573,6 +1747,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     }
     // 這台電腦有哪些校對 agent、有沒有 yt-dlp 和 Soniox 金鑰（#184 起取代舊首頁的 /api/home）
     if (req.method === "GET" && p === "/api/tools") return send(res, 200, { tools: tools() });
+    if (req.method === "GET" && p === "/api/projects") return send(res, 200, { projects: recentProjects() });
     // 影片庫（#184）：GET 清單、POST add（用 Finder 選資料夾或影片檔）、POST remove
     if (p === "/api/library" || p === "/api/library/add" || p === "/api/library/remove") {
       if (req.method === "GET" && p === "/api/library") return send(res, 200, libraryView());
@@ -1648,8 +1823,9 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (src.site !== "youtube" && !want) return fail(res, 400, `${SITE_LABEL[src.site]} 的影片看不出說的是哪種語言，請先在旁邊選好語言`);
       // 只連結（#181）：YouTube 才能嵌入播放；Facebook、X 沒有能控制播放的嵌入，要下載
       const link = b.mode === "link";
-      // 沒有作者字幕時（#182）：預設只抓音檔用 Soniox；也可以選 YouTube 自動字幕（免費、品質較差）
-      const noCaptions = b.captions === "auto" ? "auto" : "soniox";
+      // 沒有作者字幕時（#182）：預設只抓音檔用 Soniox；也可以選 YouTube 自動字幕（免費、品質較差）。
+      // none（MCP 的 import_youtube 預設，#218）：沒有作者字幕就停下來，不花錢、不建專案
+      const noCaptions = b.captions === "auto" || b.captions === "none" ? b.captions : "soniox";
       if (link && src.site !== "youtube") return fail(res, 400, "只有 YouTube 影片可以只連結；Facebook 和 X 要下載影片");
       if (!d.hasYtDlp()) return fail(res, 409, "這台電腦沒有 yt-dlp，沒辦法下載網路影片");
       for (const [k, v] of imports) if (v.finished && Date.now() - v.finished > 3600_000) imports.delete(k);
@@ -1708,6 +1884,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     }
 
     if (p === "/api/youtube" || p.startsWith("/api/youtube/")) return youtubeRoute(req, res, p);
+    if (p === "/api/asr" || p.startsWith("/api/asr/")) return asrRoute(req, res, p);
 
     // 直式短片（#54）：/shorts、/shorts/suggest、/shorts/<片段>/(export|reveal)
     const sm = /^\/api\/projects\/([0-9a-f]{16})\/shorts(?:\/(suggest)|\/([a-z0-9-]{1,40})\/(export|reveal))?$/.exec(p);
@@ -1719,7 +1896,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (req.method !== "GET" && isLinked(found.project)) return fail(res, 409, "這支是 YouTube 連結（沒有下載影片），不能做這件事；要剪輯或燒字幕請用「下載影片」另外匯入");
       return shortsRoute(req, res, sm[1], found.dir, found.project, sm[2] || sm[4] || "", sm[3] || "", body);
     }
-    const m = /^\/api\/projects\/([0-9a-f]{16})(?:\/(video|thumbs|wave|burn|suggest|cancel|reveal|retry|reprocess|relayout|forget|clear|youtube|captions|recap|module|mindmap|drive|describe|handoff|names|speakers|translate|subtitle-file|ask|ask-stop|notes|manage))?$/.exec(p);
+    const m = /^\/api\/projects\/([0-9a-f]{16})(?:\/(title|ai|video|thumbs|wave|burn|suggest|cancel|reveal|retry|reprocess|relayout|forget|clear|youtube|captions|recap|module|mindmap|drive|describe|handoff|names|speakers|translate|subtitle-file|ask|ask-stop|notes|manage|corrections|rev|no-subtitles))?$/.exec(p);
     if (!m) return fail(res, 404, "not found");
     const [, id, action] = m;
     // 先收完內容再讀專案，存檔才是拿最新的版本比 rev（中間可能剛好燒完字幕）
@@ -1729,6 +1906,8 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     const { dir, project } = found;
 
     if (req.method === "GET" && !action) return send(res, 200, publicView(id, dir, project));
+    // 頁面用來發現別人（例如 agent 透過 MCP）改過這支（#213）：只回版本，不回內容
+    if (req.method === "GET" && action === "rev") return send(res, 200, { rev: project.rev, status: project.status });
     if (req.method === "GET" && action === "manage") return send(res, 200, manageInfo(id, dir, project));
     if (req.method === "GET" && (action === "video" || action === "thumbs" || action === "wave") && isLinked(project)) return fail(res, 404, "這支是 YouTube 連結，沒有本機影片檔");
     if (req.method === "GET" && action === "speakers" && isLinked(project)) return send(res, 200, { craig: null });
@@ -1748,6 +1927,26 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (!fs.existsSync(project.video)) return fail(res, 404, "原始影片不見了（被移動或刪除）");
       if (action === "thumbs") return serveThumbs(req, res, project.video, project.duration_ms || 0);
       return serveWave(res, `project:${id}`, project.video, project.duration_ms || 0);
+    }
+    // 二次校正（#213，MCP 的 apply_corrections／revert_corrections）：和頁面存檔一樣比 rev，規則見 lib/cue-corrections.mjs
+    if (req.method === "POST" && action === "corrections") {
+      if (project.status !== "ready") return fail(res, 409, "字幕還沒好");
+      const busy = jobs.get(id)?.kind;
+      if (busy === "clear" || busy === "translate") return fail(res, 409, "這支正在清資料或翻譯，好了再改");
+      if (body.rev !== project.rev) return fail(res, 409, "這個專案在你讀了之後改過了（rev 不同），請重新讀逐字稿再改");
+      const by = typeof body.by === "string" ? body.by : "";
+      if (!CLIENT_NAME.test(by)) return fail(res, 400, "by 不對");
+      if (body.revert !== undefined) {
+        if (typeof body.revert !== "string" || !/^[a-z0-9-]{1,60}$/.test(body.revert)) return fail(res, 400, "batch 不對");
+        const r = revertCorrections(project.cues, body.revert);
+        if (r.reverted) { project.cues = validateCues(r.cues); project.rev += 1; save(dir, project); }
+        return send(res, 200, { rev: project.rev, reverted: r.reverted, skipped: r.skipped });
+      }
+      if (!Array.isArray(body.edits) || !body.edits.length || body.edits.length > 200) return fail(res, 400, "修正清單要有 1～200 筆");
+      const batch = `${by}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+      const r = applyCorrections(project.cues, body.edits, { by, batch });
+      if (r.applied.length) { project.cues = validateCues(r.cues); project.rev += 1; save(dir, project); }
+      return send(res, 200, { rev: project.rev, ...(r.applied.length ? { batch } : {}), applied: r.applied, rejected: r.rejected });
     }
     if (req.method === "PUT" && !action) {
       const b = body;
@@ -1802,6 +2001,35 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     // Ask AI（#171）：GET 對話、POST 提問、DELETE 清除；ask-stop 停止
     if (action === "ask" || action === "ask-stop") return askRoute(req, res, id, dir, project, action, body);
     // 學習筆記（#172）：GET 讀 notes.md（手改的也讀得回來）、PUT 整份存回；全部刪光就刪檔。「不要字幕」的影片也能記
+    // 專案標題（#235）：只是名稱，不加 rev（不跟字幕的自動存檔搶版本）。
+    // 辨識那一步會把整份專案寫回去，改的標題會被蓋掉，所以處理中先擋
+    // 換這支影片用的 AI（#244）：之後的校對、說明欄、翻譯、AI 剪輯、Ask AI 都用它；處理中不能換
+    if (action === "ai") {
+      if (req.method !== "POST") return fail(res, 405, "method not allowed");
+      if (jobs.has(id) || asking.has(id)) return fail(res, 409, "AI 正在處理這支影片，處理完再換");
+      const who = typeof body.proofreader === "string" ? body.proofreader : "";
+      if (!PROOFREADERS.includes(who)) return fail(res, 400, "不認得這個 AI");
+      if (MAY_USE_CHINA_CLOUD_LLM.includes(who) && project.privacy !== "public") return fail(res, 409, `這支影片標成含個資，不能交給 ${who}；請換一個校對 agent`);
+      if (!proofreaderAvailable(who)) return agentMissing(res, who);
+      project.proofreader = who;
+      save(dir, project);
+      return send(res, 200, { proofreader: who, sources: askSources(project) });
+    }
+    if (action === "title") {
+      if (req.method !== "POST") return fail(res, 405, "method not allowed");
+      if (["prepare", "clear"].includes(jobs.get(id)?.kind)) return fail(res, 409, "還在處理中，處理完再改標題");
+      if (typeof body.title !== "string") return fail(res, 400, "標題格式不對");
+      const title = cleanTitle(body.title);
+      if (title === null) return fail(res, 400, "標題最多 100 字");
+      if (title) project.title = title; else delete project.title;
+      project.title_at = new Date().toISOString();
+      // 已經用 drive-put 存過（#235）：存一次，Drive 資料夾跟著改名
+      const rename = Boolean(project.drive?.api && project.drive.folder_id && d.driveApi());
+      if (rename) markDrivePending(project);
+      save(dir, project);
+      if (rename) queueDrive(id, dir);
+      return send(res, 200, { title: titleOf(project), title_set: Boolean(project.title), title_at: project.title_at });
+    }
     if (action === "notes") {
       const file = path.join(dir, "notes.md");
       if (req.method === "GET") {
@@ -1814,7 +2042,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (r.error === "too-many") return fail(res, 400, `筆記最多 ${NOTES_MAX} 則`);
       if (r.error === "too-long") return fail(res, 400, `每則筆記最多 ${NOTE_MAX} 字`);
       if (r.error) return fail(res, 400, "筆記的格式不對");
-      const md = formatNotes(r.notes, { title: project.name });
+      const md = formatNotes(r.notes, { title: titleOf(project) });
       if (Buffer.byteLength(md) > NOTES_FILE_MAX) return fail(res, 400, "筆記太多了，整份超過 1 MB");
       if (r.notes.length) writePrivate(file, md);
       else fs.rmSync(file, { force: true });
@@ -1834,7 +2062,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (project.status !== "ready") return fail(res, 409, "字幕還沒好");
       const ch = loadSettings(env).channels.find((x) => x.id === body.channel);
       if (!ch) return fail(res, 400, "請先選要上傳到哪個頻道");
-      if (!ch.connected) return fail(res, 409, `「${ch.title}」的授權失效了，請到「設定」重新連結`);
+      if (!ch.connected) return reauthFail(res, ch);
       ytClient();
       const meta = videoMeta({ ...body, description: typeof body.description === "string" ? body.description : remapDescription(project.description || "", project.cuts || []) });
       // 不要字幕的專案（#158）：不管頁面或頻道預設怎麼選，都不燒、不掛 CC
@@ -1857,7 +2085,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (uploadedCuts !== cutsKey(cuts)) return fail(res, 409, "上傳之後改過剪輯，字幕時間會對不上 YouTube 上的影片。請把剪輯改回上傳時的樣子，或到 YouTube Studio 手動上傳字幕");
       const ch = loadSettings(env).channels.find((x) => x.id === y.channel);
       if (!ch) return fail(res, 409, `「${y.channel_title || "上傳的頻道"}」已經從設定移除，請到「設定」重新連結`);
-      if (!ch.connected) return fail(res, 409, `「${ch.title}」的授權失效了，請到「設定」重新連結`);
+      if (!ch.connected) return reauthFail(res, ch);
       ytClient();
       const cues = (project.cues || []).filter((c) => c.text.trim());
       if (!cues.length) return fail(res, 409, "沒有字幕可以掛");
@@ -1870,7 +2098,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         await uploadCaption({ fetch: d.youtubeFetch, getToken: tokenGetter(ch.id), videoId: y.video_id, srt, language: y.language || ch.defaults.language, signal: ac.signal });
       } catch (e) {
         if (ac.signal.aborted) return fail(res, 409, "已經停止，字幕沒有掛上去");
-        if (e.code === "reauth") return fail(res, 409, e.message);
+        if (e.code === "reauth") return reauthFail(res, ch);
         logError(`[studio] adding CC captions failed: ${errText(e, 200)}`);
         return fail(res, 502, `CC 字幕沒有掛上去：${errText(e, 200)}`);
       } finally {
@@ -1888,7 +2116,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       const ai = body.ai !== false;
       if (ai) {
         checkProofreader(project.proofreader || "claude", project.privacy);
-        if (!proofreaderAvailable(project.proofreader || "claude")) return fail(res, 409, `${project.proofreader || "claude"} 沒有裝在這台電腦`);
+        if (!proofreaderAvailable(project.proofreader || "claude")) return agentMissing(res, project.proofreader || "claude");
       }
       startJob(id, () => runSuggest(id, dir, { ai }));
       return send(res, 200, { started: true });
@@ -1902,7 +2130,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (!cues.length) return fail(res, 409, "沒有字幕，寫不出說明欄");
       const who = project.proofreader || "claude";
       checkProofreader(who, project.privacy);
-      if (!proofreaderAvailable(who)) return fail(res, 409, `${who} 沒有裝在這台電腦`);
+      if (!proofreaderAvailable(who)) return agentMissing(res, who);
       const ac = new AbortController();
       const job = { kind: "describe", step: "describe", progress: 0, started: Date.now(), abort: () => ac.abort() };
       job.done = new Promise((r) => { job.finish = r; });
@@ -1942,7 +2170,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         const recap = await d.meetingRecap(paras, { signal: ac.signal });
         const latest = readProject(dir);   // 等的時候可能有人在改字：只更新總結
         latest.recap = { ...recap, key: recapKey(paras), created: new Date().toISOString() };
-        fs.writeFileSync(path.join(dir, "summary.md"), rf.summaryMarkdown({ header: rf.headerLines({ name: latest.name }), intro: recap.intro, chapters: recap.chapters, full: recap.full, short: recap.short, transcript: recapTranscript(cues) }));
+        fs.writeFileSync(path.join(dir, "summary.md"), rf.summaryMarkdown({ header: rf.headerLines({ name: titleOf(latest) }), intro: recap.intro, chapters: recap.chapters, full: recap.full, short: recap.short, transcript: recapTranscript(cues) }));
         markDrivePending(latest);
         save(dir, latest);
         if (!d.driveDisabled()) queueDrive(id, dir);
@@ -1992,7 +2220,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         const isMap = mod.output === "mindmap";
         let file = "mindmap.md", content = withNewline(out.markdown);   // 心智圖照 App 的檔名，內容是元件轉好的原樣
         if (!isMap) {
-          const [x] = rf.extraFiles([{ label, markdown: out.markdown }], { header: rf.headerLines({ name: latest.name }), taken: ["summary.md", "mindmap.md", "mindmap.opml", "mindmap.svg", "project.json", "timing.json", "asr.json", ...others] });
+          const [x] = rf.extraFiles([{ label, markdown: out.markdown }], { header: rf.headerLines({ name: titleOf(latest) }), taken: ["summary.md", "mindmap.md", "mindmap.opml", "mindmap.svg", "project.json", "timing.json", "asr.json", ...others] });
           [file, content] = [x.file, x.markdown];
         }
         const extras = isMap && out.opml ? ["mindmap.opml"] : [];
@@ -2027,7 +2255,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (!cues.length) return fail(res, 409, "沒有字幕，沒有可以改的地方");
       const who = project.proofreader || "claude";
       checkProofreader(who, project.privacy);
-      if (!proofreaderAvailable(who)) return fail(res, 409, `${who} 沒有裝在這台電腦`);
+      if (!proofreaderAvailable(who)) return agentMissing(res, who);
       const ac = new AbortController();
       const job = { kind: "names", step: "names", progress: 0, started: Date.now(), abort: () => ac.abort() };
       job.done = new Promise((r) => { job.finish = r; });
@@ -2104,7 +2332,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       if (!isForeign(project)) return fail(res, 409, "這支是中文影片，不用翻譯");
       const who = project.proofreader || "claude";
       checkProofreader(who, project.privacy);
-      if (!proofreaderAvailable(who)) return fail(res, 409, `${who} 沒有裝在這台電腦`);
+      if (!proofreaderAvailable(who)) return agentMissing(res, who);
       startJob(id, () => runTranslate(id, dir, { all: body.all === true }));
       return send(res, 200, { started: true });
     }
@@ -2144,6 +2372,14 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       job.abort();
       return send(res, 200, { cancelled: true });
     }
+    // 停止或失敗、還沒有字幕的改成「不要字幕」（#240）：不用清掉重來就能剪、能上傳。辨識結果（asr.json）留著，之後再上字幕不用重付
+    if (req.method === "POST" && action === "no-subtitles") {
+      if (jobs.has(id) || !canSkipSubs(project)) return fail(res, 409, "這支影片現在不能改成「不要字幕」");
+      const { lang: _l, lang_mode: _m, tracks: _t, speakers: _k, stopped_at: _a, translate: _r, video_original, ...rest } = project;
+      // 補過聲音的（#129）換回原始錄影
+      save(dir, { ...rest, video: video_original || project.video, status: "ready", error: "", report: null, rev: (project.rev || 0) + 1, source: { kind: "none", captions: "none" } });
+      return send(res, 200, { ready: true });
+    }
     // 重試（失敗的）和重新處理（做好的，會取代目前的字幕）走同一條路；有 asr.json 就不再送 Soniox
     if (req.method === "POST" && (action === "retry" || action === "reprocess")) {
       // 停止過的（#67）和失敗的一樣可以按「重新開始」
@@ -2155,7 +2391,7 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         project.source = { ...rest, captions: "soniox" };
       }
       // 用作者字幕或自己的字幕檔（#56、#148）的專案不辨識，不用 Soniox 金鑰
-      d.preflight({ privacy: project.privacy, proofreader: project.proofreader, engine: project.source?.captions_file ? "none" : "soniox", burn: false });
+      d.preflight({ privacy: project.privacy, proofreader: project.proofreader, engine: project.source?.captions_file ? "none" : projectEngine(project, dir), burn: false });
       project.status = "processing";
       project.error = "";
       delete project.stopped_at;
@@ -2207,19 +2443,39 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     if (req.method === "POST" && action === "drive") {
       if (jobs.has(id)) return fail(res, 409, "還在處理中，好了會自動存");
       if (d.driveDisabled()) return fail(res, 409, "已設定成不存到 Drive");
-      if (!project.recap && !Object.keys(project.modules || {}).length) return fail(res, 409, "還沒有會後總結或延伸的結果可以存");
+      const api = d.driveApi();
+      // 經 drive-put（#235）：字幕好了就能存整包；照舊複製時只存會後總結與延伸
+      if (api ? project.status !== "ready" : !project.recap && !Object.keys(project.modules || {}).length) {
+        return api ? fail(res, 409, "字幕還沒好，好了再存") : fail(res, 409, "還沒有會後總結或延伸的結果可以存");
+      }
+      if (body.account !== undefined && !DRIVE_ACCOUNTS.includes(body.account)) return fail(res, 400, "要存的帳號不對");
+      const opt = api ? { account: body.account, video: body.video === true } : {};
       const latest = readProject(dir);
       markDrivePending(latest);
       save(dir, latest);
-      const drive = await queueDrive(id, dir);
+      // 連影片一起存要好幾分鐘：先回頁面，存好之前頁面會一直問
+      if (opt.video) {
+        queueDrive(id, dir, opt);
+        // 頁面照這個時間問到存好為止（#235 review：大影片不會問到一半就停）
+        return send(res, 202, { drive: driveView(id, latest.drive), wait_ms: driveTimeoutMs(fileBytes(project.video) + folderBytes(dir)) + 60_000 });
+      }
+      const drive = await queueDrive(id, dir, opt);
       if (drive?.error && drive.failed && (!drive.saved || drive.failed > drive.saved)) return fail(res, 502, drive.error);
       return send(res, 200, { drive: driveView(id, drive) });
     }
     if (req.method === "POST" && action === "reveal") {
       const b = body;
+      // 經 drive-put 存的（#235）：Drive 不一定掛在這台，打開網頁上的資料夾
+      if (b.what === "drive" && project.drive?.api) {
+        const dr = project.drive, rec = DRIVE_ACCOUNTS.includes(b.account) && b.account !== dr.account ? dr.folders?.[b.account] : dr;   // 視窗裡選的帳號那個資料夾
+        const url = driveFolderUrl(rec?.folder_id);
+        if (!url) return fail(res, 409, "還沒存到 Drive");
+        d.openUrl(url);
+        return send(res, 200, { ok: true });
+      }
       const target = b.what === "burned" && project.burn?.output ? path.join(dir, project.burn.output)
         : b.what === "summary" ? path.join(dir, "summary.md")
-        : b.what === "drive" && project.drive?.folder && project.drive.root ? path.join(project.drive.root, project.drive.folder)
+        : b.what === "drive" && project.drive?.folder && project.drive.root && !project.drive.api ? path.join(project.drive.root, project.drive.folder)
         : b.what === "module" && typeof b.key === "string" && Object.hasOwn(project.modules || {}, b.key) && project.modules[b.key].file ? path.join(dir, project.modules[b.key].file)
         : path.join(dir, "subtitles.srt");
       d.reveal(fs.existsSync(target) ? target : dir);
@@ -2240,8 +2496,20 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       // 清理中占住這個專案，別的動作（輸出、上傳、存檔觸發的工作）不會同時碰資料夾
       jobs.set(id, { kind: "clear", step: "clear", progress: 0, started: Date.now(), abort() {}, done: Promise.resolve() });
       const moved = [];
-      let videoTrashed = false, originalTrashed = false, originalFailed = false;
+      let videoTrashed = false, originalTrashed = false, originalFailed = false, craigTrashed = false, craigFailed = false, driveSaved = null;
+      const craigZip = body.trashCraig === true ? craigZipOf(project) : "";
       try {
+        // 先存 Drive 再丟（#235）：經 drive-put 存、字幕好了才存；沒改過的檔 drive-put 不重傳。
+        // 沒存成就不清，頁面說原因，另給「不存，直接清掉」（skipDrive）
+        if (body.skipDrive !== true && manageDrive(project)) {
+          const dr = await queueDrive(id, dir);
+          if (!dr?.saved || (dr.error && dr.failed > dr.saved)) {
+            jobs.delete(id);
+            const why = dr?.error || "不知道原因";
+            return fail(res, 502, `沒有存到 Drive，所以先不清：${why}`, { drive_failed: true });
+          }
+          driveSaved = dr;
+        }
         if (body.keepOutputs !== false) {
           const home = path.dirname(sourceVideo(project));   // 補音版放在專案資料夾裡（#129），輸出檔搬到原檔旁邊
           for (const { file } of Object.values(outputsOf(dir, project))) {
@@ -2255,6 +2523,13 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
         if (body.trashVideo === true && project.source?.downloaded && fs.existsSync(project.video)
           && path.dirname(fs.realpathSync(project.video)) === realDir(d.downloadDir())) {
           try { await d.trash(project.video); videoTrashed = true; } catch (e) { logError(`[studio] could not trash the downloaded video: ${errText(e, 200)}`); }
+        }
+        // 對應的 Craig zip（#235）：勾了才丟；丟不掉只提醒
+        if (craigZip) {
+          try { await d.trash(craigZip); craigTrashed = true; } catch (e) {
+            craigFailed = true;
+            logError(`[studio] could not trash the Craig zip: ${errText(e, 200)}`);
+          }
         }
         // 已經上傳到 YouTube 的原始錄影（#75）：資料夾已經清了，原片丟不掉只提醒，不算整個失敗
         if (trashOriginal && fs.existsSync(sourceVideo(project))) {
@@ -2273,9 +2548,88 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
       forgetRecent(dir, env);
       projects.delete(id);
       return send(res, 200, { trashed: path.basename(dir), moved: moved.map(([, to]) => path.basename(to)), ...(videoTrashed ? { video_trashed: true } : {}),
-        ...(originalTrashed ? { original_trashed: true } : {}), ...(originalFailed ? { original_failed: true } : {}) });
+        ...(originalTrashed ? { original_trashed: true } : {}), ...(originalFailed ? { original_failed: true } : {}),
+        ...(craigTrashed ? { craig_trashed: true } : {}), ...(craigFailed ? { craig_failed: true } : {}),
+        ...(driveSaved ? { drive: { where: driveView(id, driveSaved).where, folder: driveSaved.folder } } : {}) });
     }
     return fail(res, 405, "method not allowed");
+  }
+
+  // ---- 轉錄服務（#205）：各家金鑰統一在設定頁輸入；金鑰只從頁面送到這裡一次，存進鑰匙圈，之後不回傳 ----
+  const defaultEngine = () => loadAsrSettings(env).default;
+  const asrKey = (id) => id === "soniox" ? resolveSonioxKey() : resolveKey(id, { secrets: d.asrSecrets, legacyGet: d.asrLegacy });
+  // 能不能用：雲端看有沒有金鑰；本機（#225）看有沒有裝
+  const asrReady = (id) => PROVIDERS[id]?.local ? Boolean(d.cohereReady()) : Boolean(asrKey(id));
+  // 舊專案沒記引擎：有 asr.json 的是 Soniox 辨識的（#205 之前只有 Soniox），沒有的用現在的預設
+  const projectEngine = (p, dir) => ENGINES.includes(p.asr_engine) ? p.asr_engine : fs.existsSync(asrFile(dir)) ? "soniox" : defaultEngine();
+  function asrView() {
+    const prices = loadAsrPrices();   // 價格表（meeting-scribe#238）：工作室都是檔案轉錄，看 file 那一項
+    return {
+      default: defaultEngine(),
+      engines: ENGINES.map((id) => PROVIDERS[id].local
+        // 本機引擎（#225）：不用金鑰、不花錢；key 只說裝好了沒
+        ? { id, label: PROVIDERS[id].label, note: PROVIDERS[id].note, local: true, usd_per_hour: 0, price_checked: "", key: d.cohereReady() ? "local" : "" }
+        : { id, label: PROVIDERS[id].label, note: PROVIDERS[id].note,
+          usd_per_hour: priceOf(prices, id, "file")?.usd_per_hour ?? null, price_checked: priceOf(prices, id, "file")?.checked || "",
+          // Soniox 另有金鑰檔與舊鑰匙圈位置：只說有沒有
+          key: id === "soniox" ? (d.asrSecrets.get("soniox") ? "keychain" : resolveSonioxKey() ? "other" : "") : keyStatus(id, { secrets: d.asrSecrets, legacyGet: d.asrLegacy }) }),
+      // AI 用的金鑰（#244）：不是轉錄服務，只能輸入、測試、刪除，不能設成預設辨識引擎
+      ai_keys: [{ id: ANTHROPIC_ACCOUNT, label: "Anthropic（Claude API）", key: anthropicKeyStatus({ env, secrets: d.asrSecrets }) }],
+    };
+  }
+  async function asrRoute(req, res, p) {
+    const body = req.method === "POST" ? await readBody(req) : {};
+    if (req.method === "GET" && p === "/api/asr") return send(res, 200, asrView());
+    if (req.method !== "POST") return fail(res, 405, "method not allowed");
+    const id = body.engine;
+    if (id === ANTHROPIC_ACCOUNT) return anthropicKeyRoute(res, p, body);
+    if (!ENGINES.includes(id)) return fail(res, 400, "不認得的轉錄服務");
+    if (PROVIDERS[id].local) {
+      if (p !== "/api/asr/default") return fail(res, 400, "本機引擎不用金鑰");
+      if (!d.cohereReady()) return fail(res, 409, "這台沒有裝本機 Cohere，安裝步驟在 docs/setup.md");
+    }
+    if (p === "/api/asr/key") {
+      const key = typeof body.key === "string" ? body.key.trim() : "";
+      if (!validKey(key)) return fail(res, 400, "金鑰看起來不完整（只能有英數、-、_、.）");
+      d.asrSecrets.set(id, key);
+      return send(res, 200, asrView());
+    }
+    if (p === "/api/asr/remove") {
+      d.asrSecrets.delete(id);
+      return send(res, 200, asrView());
+    }
+    if (p === "/api/asr/default") {
+      saveAsrSettings({ default: id }, env);
+      return send(res, 200, asrView());
+    }
+    if (p === "/api/asr/test") {
+      const key = asrKey(id);
+      if (!key) return fail(res, 409, `這台電腦沒有 ${PROVIDERS[id].label} 的金鑰`);
+      try { await testKey(id, key, { fetchImpl: d.asrFetch }); } catch (e) { return fail(res, 502, e.message); }
+      return send(res, 200, { ok: true });
+    }
+    return fail(res, 404, "not found");
+  }
+
+  // Anthropic 金鑰（#244，Claude API 用）：和轉錄服務同一個鑰匙圈 service，account 是 anthropic
+  async function anthropicKeyRoute(res, p, body) {
+    if (p === "/api/asr/key") {
+      const key = typeof body.key === "string" ? body.key.trim() : "";
+      if (!validKey(key)) return fail(res, 400, "金鑰看起來不完整（只能有英數、-、_、.）");
+      d.asrSecrets.set(ANTHROPIC_ACCOUNT, key);
+      return send(res, 200, asrView());
+    }
+    if (p === "/api/asr/remove") {
+      d.asrSecrets.delete(ANTHROPIC_ACCOUNT);
+      return send(res, 200, asrView());
+    }
+    if (p === "/api/asr/test") {
+      const key = resolveAnthropicKey({ env, secrets: d.asrSecrets });
+      if (!key) return fail(res, 409, "這台電腦沒有 Anthropic 的金鑰");
+      try { await testAnthropicKey(key, { fetchImpl: d.anthropicFetch }); } catch (e) { return fail(res, 502, e.message); }
+      return send(res, 200, { ok: true });
+    }
+    return fail(res, 400, "Anthropic 金鑰不能設成辨識引擎");
   }
 
   // 設定頁的 YouTube：OAuth 用戶端、連結頻道、各頻道的預設值（#40）
@@ -2325,7 +2679,12 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     const s = loadSettings(env);
     const ch = s.channels.find((x) => x.id === cid);
     if (!ch) return fail(res, 404, "找不到這個頻道");
-    if (req.method === "GET" && what === "playlists") return send(res, 200, { items: await myPlaylists({ fetch: d.youtubeFetch, getToken: tokenGetter(cid) }) });
+    if (req.method === "GET" && what === "playlists") {
+      try { return send(res, 200, { items: await myPlaylists({ fetch: d.youtubeFetch, getToken: tokenGetter(cid) }) }); } catch (e) {
+        if (e.code === "reauth") return reauthFail(res, ch);
+        throw e;
+      }
+    }
     if (req.method === "POST" && what === "default") {
       s.default_channel = cid;
       saveSettings(s, env);
@@ -2360,18 +2719,43 @@ export function createStudio({ env = process.env, token = randomBytes(24).toStri
     });
   });
 
+  // 遠端 MCP 入口（#213，個人設定 studio_mcp.remote）：另一個伺服器，綁 Tailscale 位址，只開 /mcp，只認遠端 client 的 token
+  let remote = null;
+  function listenRemote(cfg) {
+    remote = http.createServer((req, res) => {
+      // 這個埠對 tailnet 開放，連線的人還沒驗過 token：任何例外（包括 new URL 解析不了的請求目標）都只回錯誤，不能讓工作室掛掉
+      (async () => {
+        const url = new URL(req.url, "http://localhost");
+        if (url.pathname !== "/mcp") return fail(res, 404, "not found");
+        return mcpEntry(req, res, { hosts: cfg.hosts.map((h) => `${h}:${remote.address().port}`), clients: cfg.clients });
+      })().catch(() => { if (!res.headersSent) fail(res, 400, "bad request"); else res.destroy(); });
+    });
+    return new Promise((resolve, reject) => {
+      remote.once("error", reject);
+      remote.listen(cfg.port, cfg.bind, () => {
+        remote.off("error", reject);
+        remote.on("error", (e) => console.error("[studio-mcp] remote:", e.message));
+        resolve(remote.address().port);
+      });
+    });
+  }
+
   return {
-    server, token, jobs,
+    server, token, jobs, listenRemote, mcpDir,
     listen(p = 0) {
       return new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(p, "127.0.0.1", () => { port = server.address().port; tidyRecent(); resolve(port); });
       });
     },
-    close: () => new Promise((resolve) => server.close(() => {
-      if (previewTmp) fs.rmSync(previewTmp, { recursive: true, force: true });
-      resolve();
-    })),
+    close: () => new Promise((resolve) => {
+      const remoteClosed = remote ? new Promise((r) => { remote.close(() => r()); remote.closeAllConnections?.(); }) : Promise.resolve();
+      server.close(async () => {
+        await remoteClosed;
+        if (previewTmp) fs.rmSync(previewTmp, { recursive: true, force: true });
+        resolve();
+      });
+    }),
   };
 }
 
@@ -2477,7 +2861,7 @@ function removePidFile() {
 
 async function main() {
   const args = process.argv.slice(2).filter((x) => x !== "--");
-  const port = Number(process.env.CYCLONE_STUDIO_PORT || 8766);
+  const port = studioPort();   // 個人設定 studio_port 或 CYCLONE_STUDIO_PORT，預設 8766
   const url = `http://127.0.0.1:${port}/`;
   // 停止：先中止燒錄、等工作把暫存刪掉（最多 3 秒；辨識中的沒辦法中止，暫存下次啟動時清）
   let stopping = false;
@@ -2501,6 +2885,17 @@ async function main() {
   }
   writePidFile(port);
   console.error(`[studio] Subtitle Studio is running at ${url} (Ctrl+C or the page's close button to stop)`);
+  // MCP（#213）：本機 agent 用的 token 沒有就建一把（0600，不印出來）；個人設定有 studio_mcp.remote 才開遠端入口
+  try { ensureMcpToken(studio.mcpDir, "local"); console.error(`[studio] MCP for local agents at ${url}mcp`); } catch (e) { logError(`[studio] MCP token: ${e.message}`); }
+  const remoteCfg = remoteMcpConfig(loadAsrProfile().profile);
+  if (remoteCfg?.problem) logError(`[studio] remote MCP is off: ${remoteCfg.problem}`);
+  else if (remoteCfg) {
+    try {
+      for (const c of remoteCfg.clients) ensureMcpToken(studio.mcpDir, c);
+      await studio.listenRemote(remoteCfg);
+      console.error(`[studio] remote MCP for ${remoteCfg.clients.join(", ")} at http://${remoteCfg.bind}:${remoteCfg.port}/mcp`);
+    } catch (e) { logError(`[studio] remote MCP could not start: ${e.message}`); }
+  }
   if (!args.includes("--no-open")) spawn("open", [url], { stdio: "ignore" });
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

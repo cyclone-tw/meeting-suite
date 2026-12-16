@@ -31,7 +31,7 @@ async function quit(force = false) {
   clearTimeout(saveTimer);
   state.id = "";
   setView("closed");
-  for (const id of ["#burnOpen", "#ytOpen", "#wikiOpen", "#settingsBtn", "#langBtn", "#quitBtn", "#steps"]) $(id).hidden = true;
+  for (const id of ["#burnOpen", "#ytOpen", "#wikiOpen", "#titleEdit", "#driveSave", "#settingsBtn", "#langBtn", "#quitBtn", "#steps"]) $(id).hidden = true;
   $("#projName").textContent = "";
   $("#privBadge").hidden = true;
   video.unload();

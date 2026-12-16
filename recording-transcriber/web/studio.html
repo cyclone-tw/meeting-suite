@@ -37,6 +37,8 @@
   <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4.5A1.5 1.5 0 016.5 3H19v15H6.5A1.5 1.5 0 005 19.5z"/><path d="M5 19.5A1.5 1.5 0 006.5 21H19v-3"/><path d="M9 7h6"/></symbol>
   <symbol id="i-side" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
   <symbol id="i-yt" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="3.5" fill="currentColor" stroke="none"/><path d="M10 9v6l5-3z" fill="#fff" stroke="none"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 000-8 6 6 0 00-11.5 1.5A3.3 3.3 0 007 18z"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4"/><path d="M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 001 1h14a1 1 0 001-1v-4"/></symbol>
 </svg>
 
@@ -44,6 +46,7 @@
   <button class="btn ghost" id="libToggle" hidden aria-pressed="true" aria-controls="lib" title="顯示或收起左邊的影片庫（⌘B）" aria-label="影片庫"><svg class="icon"><use href="#i-side"/></svg></button>
   <span id="appName"><img src="/app-icon.png" alt=""><span class="app-label">Cyclone 字幕工作室</span></span>
   <span id="projName"></span>
+  <button class="btn ghost" id="titleEdit" hidden title="改標題：Drive 資料夾、影片庫、YouTube 上傳和交接單都用這個名稱，影片檔名不變" aria-label="改標題"><svg class="icon"><use href="#i-pen"/></svg></button>
   <span class="badge warn" id="privBadge" hidden>含個資</span>
   <ol id="steps" aria-label="步驟">
     <li data-s="1"><b>1</b><span>選影片</span></li>
@@ -55,7 +58,9 @@
   <span id="saveNote" aria-live="polite"></span>
   <span class="hdr-right">
     <button class="btn solid" id="burnOpen" hidden><svg class="icon"><use href="#i-fire"/></svg>輸出影片</button>
+    <button class="btn solid" id="subsAdd" hidden title="這支選了「不要字幕」；改變主意就從這裡上字幕，剪輯、標題和筆記都會留著">上字幕</button>
     <button class="btn" id="ytOpen" hidden title="上傳到 YouTube（需要的影片會先自動輸出）"><svg class="icon"><use href="#i-upload"/></svg><span class="yt-label-long">上傳 </span>YouTube</button>
+    <button class="btn ghost" id="driveSave" hidden title="把字幕、逐字稿、說明欄、會後總結等存成 Google Drive 上的一個資料夾" aria-label="存到 Drive"><svg class="icon"><use href="#i-cloud"/></svg><span class="hdr-label">存到 Drive</span></button>
     <button class="btn ghost" id="wikiOpen" hidden title="把字幕和說明欄整理成交接單，放到 iCloud 共用資料夾的 to-wiki，交給 coding agent 整理成筆記" aria-label="交給 agent 寫 wiki"><svg class="icon"><use href="#i-book"/></svg><span class="wiki-label">交給 agent 寫 wiki</span></button>
     <button class="btn ghost" id="settingsBtn" title="設定（YouTube 頻道、講者名冊）" aria-label="設定"><svg class="icon"><use href="#i-gear"/></svg><span class="hdr-label">設定</span></button>
     <button class="btn ghost" id="langBtn" translate="no"></button>
@@ -149,7 +154,7 @@
       <div class="seg-ctl" role="group" aria-label="字幕從哪裡來" id="subSeg">
         <button type="button" data-v="asr" aria-pressed="true">自動辨識</button>
         <button type="button" data-v="file" aria-pressed="false">用已有的字幕檔</button>
-        <button type="button" data-v="none" aria-pressed="false">不要字幕</button>
+        <button type="button" data-v="none" id="subNone" aria-pressed="false">不要字幕</button>
       </div>
       <p class="hint" id="plainHint" hidden>不辨識、不校對，也不寫說明欄，沒有任何費用。適合已經剪好、不需要字幕的 demo 影片：按下一步就直接到上傳 YouTube。</p>
       <div id="subBox" hidden>
@@ -208,7 +213,7 @@
     <div id="procRun"><button class="btn" id="procStop">停止</button></div>
     <div id="procFail" hidden>
       <p style="color:var(--warn);font-weight:600" id="procError"></p>
-      <div style="display:flex;gap:8px"><button class="btn solid" id="retryBtn">重試</button><button class="btn" id="procHome">回到所有影片</button></div>
+      <div style="display:flex;gap:8px"><button class="btn solid" id="retryBtn">重試</button><button class="btn" id="skipSubs" hidden>不要字幕，直接剪輯或上傳</button><button class="btn" id="procHome">回到所有影片</button></div>
     </div>
   </div>
 </section>
@@ -345,11 +350,13 @@
       <div class="ask-log" id="askLog" aria-live="polite"></div>
       <div class="ask-empty" id="askEmpty">
         <p style="margin:0;font-weight:600">問這支影片的任何事</p>
-        <p class="hint" style="margin:0">AI 看這支影片的字幕和說明欄回答，答案裡的時間點一下就跳過去播。用的是這支影片設定的校對 agent。</p>
+        <p class="hint" style="margin:0">AI 看這支影片的字幕和說明欄回答，答案裡的時間點一下就跳過去播。用哪個 AI 可以在下面的「AI」切換。</p>
         <div class="ask-starters" id="askStarters"></div>
       </div>
       <div class="ask-compose">
         <div class="ask-tools">
+          <!-- 這支影片用的 AI（#244）：換了之後校對、說明欄、翻譯、AI 剪輯、Ask AI 都用它 -->
+          <label class="chk" id="askAgentWrap" title="這支影片的 AI 功能（校對、說明欄、翻譯、AI 剪輯、Ask AI）都用這個"><span>AI</span><select id="askAgent" aria-label="這支影片用的 AI"></select></label>
           <label class="chk"><input type="checkbox" id="askWithTime" checked><span id="askTimeLabel">附上目前時間</span></label>
           <!-- 外部來源（#192）：每題自己勾；只有校對 agent 是 claude 時能用，wiki 要在個人設定填 QMD 索引才出現 -->
           <label class="chk" id="askWebWrap" title="讓 AI 上網搜尋外部資料（只有搜尋，不會打開任意網址）"><input type="checkbox" id="askWeb"><span>網路搜尋</span></label>
@@ -398,7 +405,7 @@
     </div>
     <div class="pane" id="descPane" hidden>
       <p class="hint" style="margin:0" id="descHint">AI 依字幕寫的簡介、章節和每章重點，可以直接改；會自動存成 youtube-description.md。</p>
-      <p class="hint" style="margin:0" id="descPlainHint" hidden>這支沒有字幕，說明欄沒有自動寫；想寫的話在這裡打，上傳時也能再改。</p>
+      <p class="hint" style="margin:0" id="descPlainHint" hidden>這支沒有字幕，說明欄沒有自動寫；想寫的話在這裡打，上傳時也能再改。要上字幕，按上面的「上字幕」。</p>
       <textarea id="descText" spellcheck="false"></textarea>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn" id="copyDesc">複製全文</button><button class="btn" id="descRedo" title="依目前的字幕重新寫，字幕不會變動">重新寫說明欄…</button><button class="btn" id="descStop" hidden>停止</button><span class="muted" id="descCount" style="font-size:13px"></span></div>
     </div>
@@ -513,6 +520,15 @@
 
 <dialog id="setDlg" aria-labelledby="setTitle">
   <h2 id="setTitle" style="font-size:18px;margin-top:0">設定</h2>
+  <h3>轉錄服務</h3>
+  <p class="hint" style="margin-top:0">新的影片用「預設」那一家辨識；已經辨識過的影片重新處理時照舊用原本那一家，不會重新付費。金鑰存在這台 Mac 的鑰匙圈，輸入後就看不到了。</p>
+  <ul id="asrList" class="asr-list"></ul>
+  <div class="names-actions" id="asrEdit" hidden>
+    <input class="text-in" id="asrKey" type="password" autocomplete="off" spellcheck="false" aria-label="API 金鑰">
+    <button class="btn sm solid" id="asrSave">儲存</button>
+    <button class="btn sm" id="asrCancel">取消</button>
+  </div>
+  <p class="muted" id="asrNote" style="margin:4px 0 0;font-size:13px" aria-live="polite"></p>
   <h3>YouTube 上傳</h3>
   <div id="ytSetup" hidden>
     <p class="hint" style="margin-top:0">每個人用自己的 Google Cloud 專案授權，工作室不會用到別人的帳號。第一次大約 15 分鐘，只要做一次：</p>
@@ -561,6 +577,7 @@
     <p class="hint warn-text" id="ytAgain" hidden></p>
     <p class="hint warn-text" id="ytOthers" hidden></p>
     <label class="field"><span>頻道</span><select id="ytChannel"></select></label>
+    <div class="yt-addcc yt-auth" id="ytAuth" hidden><p class="hint warn-text" id="ytAuthText"></p><button class="btn solid" id="ytAuthFix">重新連結這個頻道</button></div>
     <label class="field"><span>標題</span><input class="text-in" id="ytTitle" autocomplete="off"><small id="ytTitleCount"></small></label>
     <label class="field"><span>說明欄（章節時間已經照剪輯換算）</span><textarea id="ytDesc" spellcheck="false"></textarea><small id="ytDescCount"></small></label>
     <label class="field"><span>標籤（用逗號分開）</span><input class="text-in" id="ytTags" autocomplete="off"><small id="ytTagsHint"></small></label>
@@ -573,6 +590,7 @@
       <label class="hint yt-alsocc" id="ytAlsoCcRow" hidden><input type="checkbox" id="ytAlsoCc" checked><span>也掛上 CC 字幕：YouTube 能搜尋影片裡說的話、自動翻譯，別人要引用內容也方便；觀眾通常要自己按 CC 才會看到</span></label>
     </div>
     <label class="field"><span>播放清單</span><select id="ytPlaylist"><option value="">不加入播放清單</option></select></label>
+    <p class="hint warn-text" id="ytPlaylistNote" hidden></p>
     <details class="adv"><summary>更多設定</summary>
       <div class="field-row">
         <label class="field"><span>分類</span><select id="ytCategory"></select></label>
@@ -620,18 +638,35 @@
   </div>
 </dialog>
 
+<dialog id="driveDlg" aria-labelledby="driveDlgTitle">
+  <h2 id="driveDlgTitle" style="font-size:18px">存到 Google Drive</h2>
+  <p class="hint">字幕、逐字稿、說明欄、會後總結與延伸、學習筆記和辨識結果存成一個資料夾。改過再存，Drive 上的檔會換成新的。</p>
+  <label class="field"><span class="hint">存到哪個帳號</span><select id="driveAcct" class="text-in"></select></label>
+  <p class="hint" id="driveDlgWhere"></p>
+  <label class="hint" id="driveVideoRow" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" id="driveVideo"><span id="driveVideoText"></span></label>
+  <p class="hint" id="driveDlgState"></p>
+  <div class="dlg-actions">
+    <button class="btn" id="driveDlgCancel">先不要</button>
+    <button class="btn" id="driveDlgOpen" hidden>打開 Drive 資料夾</button>
+    <button class="btn solid" id="driveDlgGo">存到 Drive</button>
+  </div>
+</dialog>
+
 <dialog id="manageDlg" aria-labelledby="manageTitle">
   <h2 id="manageTitle" style="font-size:18px">整理</h2>
   <p class="hint" id="manageSize"></p>
   <label class="hint" id="manageKeepRow" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" id="manageKeep" checked><span>清掉前，把輸出的影片搬到原始影片旁邊保留<span id="manageOutputs"></span></span></label>
   <label class="hint" id="manageVideoRow" style="display:flex;gap:8px;align-items:flex-start" hidden><input type="checkbox" id="manageVideo" checked><span>這支是從 YouTube 下載的，連下載的影片一起丟垃圾桶</span></label>
   <label class="hint" id="manageOrigRow" style="display:flex;gap:8px;align-items:flex-start" hidden><input type="checkbox" id="manageOrig"><span>這支已經上傳到 YouTube，連原始錄影<span id="manageOrigSize"></span>一起丟垃圾桶。YouTube 上的是重新壓縮過的版本，之後想重剪或做短片就先留著。</span></label>
+  <label class="hint" id="manageCraigRow" style="display:flex;gap:8px;align-items:flex-start" hidden><input type="checkbox" id="manageCraig"><span id="manageCraigText"></span></label>
+  <p class="hint" id="manageDrive" hidden></p>
   <p class="hint" id="manageCcWarn" style="color:var(--warn)" hidden>這支在 YouTube 上還沒有 CC 字幕。清掉之後就補不了，建議先打開這支，在「上傳 YouTube」按「只補上 CC 字幕」。</p>
   <p class="hint" id="manageNote">清掉後整個資料夾會在垃圾桶，救得回來；原始影片不動。之後想再改這支的字幕，就要重新辨識（會再付一次辨識費）。</p>
   <p class="hint" id="manageBusy" style="color:var(--warn)" hidden>這支還在處理，處理完才能清。</p>
   <div class="dlg-actions">
     <button class="btn" id="manageCancel">先不要</button>
     <button class="btn" id="manageForget" title="檔案都留著，只是不在清單上">只移出清單</button>
+    <button class="btn" id="manageSkipDrive" hidden>不存，直接清掉</button>
     <button class="btn solid" id="manageClear">清掉處理資料</button>
   </div>
 </dialog>
@@ -672,6 +707,7 @@
 <script defer src="/studio/burn.js"></script>
 <script defer src="/studio/shorts.js"></script>
 <script defer src="/studio/youtube.js"></script>
+<script defer src="/studio/asr.js"></script>
 <script defer src="/shared/md.js"></script>
 <script defer src="/shared/icons.js"></script>
 <script defer src="/shared/ext.js"></script>

@@ -27,16 +27,36 @@ function writeExecutable(file, body) {
   return file;
 }
 
-const FAKE_MLX = `#!/usr/bin/env node
+// Fake local Cohere (#225; MLX Whisper retired in #228), installed where Cohere
+// looks by default: ~/.local/venvs/mlx-audio and ~/.cache/huggingface/hub. Cohere
+// only passes PATH/HOME/TMPDIR/HF_* to the child, so it tells the hosts apart by
+// HOME and reads ~/fake-cohere.json: { fail, sleep }.
+const FAKE_COHERE = `#!/usr/bin/env node
 const fs = require("fs");
 const path = require("path");
 const args = process.argv.slice(2);
-if (process.env.FAKE_MLX_FAIL === "1") process.exit(3);
-if (process.env.FAKE_MLX_SLEEP) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_MLX_SLEEP) * 1000);
-const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ""; };
-fs.writeFileSync(path.join(get("--output-dir"), get("--output-name") + ".json"),
-  JSON.stringify({ text: "hello", language: "en", segments: [{ start: 0, end: 1, text: "hello from " + (process.env.FAKE_WHERE || "?") }] }));
+let c = {};
+try { c = JSON.parse(fs.readFileSync(path.join(process.env.HOME, "fake-cohere.json"), "utf8")); } catch {}
+if (c.fail) { console.error("cohere-transcribe: RuntimeError: boom"); process.exit(1); }
+if (c.sleep) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(c.sleep) * 1000);
+const where = process.env.HOME.endsWith("mini-home") ? "mini" : "macbook";
+fs.writeFileSync(args[args.indexOf("--out") + 1], JSON.stringify({ segments: [{ start: 0, end: 1000, text: "hello from " + where, words: [] }] }));
 `;
+
+function installFakeCohere(home) {
+  writeExecutable(path.join(home, ".local", "venvs", "mlx-audio", "bin", "python"), FAKE_COHERE);
+  const snap = path.join(home, ".cache", "huggingface", "hub", "models--CohereLabs--cohere-transcribe-2.0-nano", "snapshots", "abc");
+  fs.mkdirSync(snap, { recursive: true });
+  fs.writeFileSync(path.join(snap, "config.json"), "{}");
+}
+
+// Cohere converts the source with the system ffmpeg first, so test media is real (silent) audio.
+const FFMPEG = spawnSync("/usr/bin/which", ["ffmpeg"], { encoding: "utf8" }).stdout.trim();
+const LOCAL = { skip: !FFMPEG };
+function writeAudio(file) {
+  spawnSync(FFMPEG, ["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-c:a", "aac", "-f", "mp4", file]);
+  return file;
+}
 
 const FAKE_YTDLP = `#!/usr/bin/env node
 const fs = require("fs");
@@ -47,7 +67,7 @@ if (args.includes("--print")) { console.log("vid123|Synthetic|Chan|2026-10-05|1:
 if (args.includes("-x")) {
   const file = args[args.indexOf("-o") + 1].replace("%(upload_date>%Y-%m-%d)s-%(title)s.%(ext)s", "2026-10-05-Synthetic.mp3");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, "synthetic-mp3");
+  fs.copyFileSync(process.env.FAKE_AUDIO, file);
 }
 `;
 
@@ -64,10 +84,10 @@ const command = args[i + 2];
 fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify({ host, command }) + "\\n");
 if (process.env.FAKE_SSH_DOWN === "1") { process.stderr.write("ssh: connect to host " + host + ": Connection refused\\n"); process.exit(255); }
 const env = { ...process.env, HOME: process.env.FAKE_MINI_HOME, FAKE_WHERE: "mini" };
-delete env.TRANSCRIBE_MLX_COMMAND;
-if (process.env.FAKE_REMOTE_MLX_FAIL === "1") env.FAKE_MLX_FAIL = "1";
-if (process.env.FAKE_REMOTE_MLX_SLEEP) env.FAKE_MLX_SLEEP = process.env.FAKE_REMOTE_MLX_SLEEP;
-delete env.FAKE_REMOTE_MLX_SLEEP;
+const control = {};
+if (process.env.FAKE_REMOTE_ASR_FAIL === "1") control.fail = true;
+if (process.env.FAKE_REMOTE_ASR_SLEEP) control.sleep = Number(process.env.FAKE_REMOTE_ASR_SLEEP);
+if (Object.keys(control).length) fs.writeFileSync(process.env.FAKE_MINI_HOME + "/fake-cohere.json", JSON.stringify(control));
 if (process.env.FAKE_SSH_FAIL_ON && command.includes("transcript-job.mjs '" + process.env.FAKE_SSH_FAIL_ON + "'")) {
   process.stderr.write("ssh: Connection reset by peer\\n");
   process.exit(255);
@@ -85,11 +105,11 @@ function setup() {
   fs.mkdirSync(macHome, { recursive: true });
   // Remote binaries live in the fake mini's ~/.local/bin, which the job runner
   // puts first on PATH, so the real Homebrew yt-dlp is never reached.
-  writeExecutable(path.join(miniHome, ".local", "bin", "mlx_whisper"), FAKE_MLX);
   writeExecutable(path.join(miniHome, ".local", "bin", "yt-dlp"), FAKE_YTDLP);
+  installFakeCohere(miniHome);
   const macBin = path.join(root, "mac-bin");
-  writeExecutable(path.join(macBin, "mlx_whisper"), FAKE_MLX);
   writeExecutable(path.join(macBin, "yt-dlp"), FAKE_YTDLP);
+  installFakeCohere(macHome);
   const sshLog = path.join(root, "ssh.log");
   fs.writeFileSync(sshLog, "");
   const env = {
@@ -103,12 +123,13 @@ function setup() {
     CYCLONE_TRANSCRIBE_REMOTE_TOOL_DIR: TOOL_ROOT,
     CYCLONE_TRANSCRIBE_ICLOUD_INBOX: inbox,
     CYCLONE_TRANSCRIBE_POLL_SECONDS: "0.2",
-    TRANSCRIBE_MLX_COMMAND: path.join(macBin, "mlx_whisper"),
+    FAKE_AUDIO: writeAudio(path.join(root, "audio.m4a")),
     // Shared by the fake mini through the fake ssh, so a mini-side handoff would show up here too (#49).
     CYCLONE_ICLOUD_ROOT: path.join(root, "icloud-drive"),
   };
   fs.mkdirSync(env.CYCLONE_ICLOUD_ROOT);
   delete env.TRANSCRIBE_LANGUAGE;
+  for (const k of ["CYCLONE_COHERE_VENV", "CYCLONE_COHERE_MODEL", "HF_HOME", "HF_HUB_CACHE"]) delete env[k];
   return { root, miniHome, inbox, sshLog, env, out: path.join(root, "harvest"), toWiki: path.join(env.CYCLONE_ICLOUD_ROOT, "Inbox", "to-wiki") };
 }
 
@@ -135,14 +156,14 @@ function jobsLeft(ctx) {
 }
 
 function harvestedText(ctx) {
-  const file = path.join(ctx.out, "transcripts", "mlx-whisper-large-v3-mlx", "transcript.json");
+  const file = path.join(ctx.out, "transcripts", "cohere-cohere-transcribe-2.0-nano", "transcript.json");
   return JSON.parse(fs.readFileSync(file, "utf8")).segments[0].text;
 }
 
-test("iCloud file runs on the mini, is harvested, and the mini job dir is removed", () => {
+test("iCloud file runs on the mini, is harvested, and the mini job dir is removed", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "meeting.mp4");
-  fs.writeFileSync(file, "synthetic-video");
+  writeAudio(file);
   const r = runClient(ctx, [file]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "mini-test");
@@ -158,18 +179,18 @@ test("iCloud file runs on the mini, is harvested, and the mini job dir is remove
   assert.match(r.stderr, /remote job dir removed/);
 });
 
-test("YouTube runs on the mini and the downloaded audio is cleaned there", () => {
+test("YouTube runs on the mini and the downloaded audio is cleaned there", LOCAL, () => {
   const ctx = setup();
   const r = runClient(ctx, ["https://www.youtube.com/watch?v=vid123"]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "mini-test");
-  assert.equal(r.report.engine, "mlx");
+  assert.equal(r.report.engine, "cohere");
   assert.equal(harvestedText(ctx), "hello from mini");
   assert.equal(r.report.remote.cleanup.deleted, 1);
   assert.deepEqual(jobsLeft(ctx), []);
 });
 
-test("unreachable mini falls back to the MacBook and says why", () => {
+test("unreachable mini falls back to the MacBook and says why", LOCAL, () => {
   const ctx = setup();
   const r = runClient(ctx, ["https://www.youtube.com/watch?v=vid123"], { FAKE_SSH_DOWN: "1" });
   assert.equal(r.status, 0, r.stderr);
@@ -180,11 +201,11 @@ test("unreachable mini falls back to the MacBook and says why", () => {
   assert.deepEqual(sshCommands(ctx), ["ping"], "no job is started when ping fails");
 });
 
-test("a failing remote ASR falls back locally and still removes the mini job dir", () => {
+test("a failing remote ASR falls back locally and still removes the mini job dir", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "talk.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
-  const r = runClient(ctx, [file], { FAKE_REMOTE_MLX_FAIL: "1" });
+  writeAudio(file);
+  const r = runClient(ctx, [file], { FAKE_REMOTE_ASR_FAIL: "1" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "local");
   assert.match(r.report.fallback_reason, /remote transcription failed/);
@@ -193,10 +214,10 @@ test("a failing remote ASR falls back locally and still removes the mini job dir
   assert.equal(r.report.remote.job_dir_removed, true);
 });
 
-test("without a remote host (none set in the profile, no --host) the job runs locally without ssh", () => {
+test("without a remote host (none set in the profile, no --host) the job runs locally without ssh", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "talk.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
+  writeAudio(file);
   const r = runClient(ctx, [file], {}, { host: "" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "local");
@@ -204,10 +225,10 @@ test("without a remote host (none set in the profile, no --host) the job runs lo
   assert.deepEqual(sshCommands(ctx), []);
 });
 
-test("a file outside the iCloud inbox runs locally without ssh", () => {
+test("a file outside the iCloud inbox runs locally without ssh", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.root, "elsewhere.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
+  writeAudio(file);
   const r = runClient(ctx, [file]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "local");
@@ -237,7 +258,7 @@ test("job runner refuses paths that escape the inbox and non-YouTube URLs", () =
   assert.deepEqual(jobsLeft(ctx), []);
 });
 
-test("a failed harvest falls back locally and still finishes the mini job", () => {
+test("a failed harvest falls back locally and still finishes the mini job", LOCAL, () => {
   const ctx = setup();
   const r = runClient(ctx, ["https://www.youtube.com/watch?v=vid123"], { FAKE_SSH_FAIL_ON: "pack" });
   assert.equal(r.status, 0, r.stderr);
@@ -247,10 +268,10 @@ test("a failed harvest falls back locally and still finishes the mini job", () =
   assert.deepEqual(jobsLeft(ctx), []);
 });
 
-test("a remote timeout falls back locally and honestly reports a job dir it could not remove", () => {
+test("a remote timeout falls back locally and honestly reports a job dir it could not remove", LOCAL, () => {
   const ctx = setup();
   const r = runClient(ctx, ["https://www.youtube.com/watch?v=vid123", "--timeout-minutes", "0.02"], {
-    FAKE_REMOTE_MLX_SLEEP: "4",
+    FAKE_REMOTE_ASR_SLEEP: "4",
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "local");
@@ -285,7 +306,7 @@ test("job runner re-validates request.json at run time", () => {
   assert.equal(fs.existsSync(path.join(dir, "package")), false);
 });
 
-test("abandoned mini job dirs older than 48 h are reaped after a run", () => {
+test("abandoned mini job dirs older than 48 h are reaped after a run", LOCAL, () => {
   const ctx = setup();
   const jobs = path.join(ctx.miniHome, ".local", "state", "cyclone-transcript-jobs");
   const orphan = path.join(jobs, "orphan-job-0001");
@@ -299,10 +320,10 @@ test("abandoned mini job dirs older than 48 h are reaped after a run", () => {
   assert.deepEqual(jobsLeft(ctx), []);
 });
 
-test("a stale remote iCloud sync is reported before relying on the inbox", () => {
+test("a stale remote iCloud sync is reported before relying on the inbox", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "talk.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
+  writeAudio(file);
   const r = runClient(ctx, [file], {
     CYCLONE_TEST_BRCTL_STATUS: "<c> background {sync:has-synced-down last-sync:2020-01-01 03:14:27.390, caught-up}",
   });
@@ -316,7 +337,7 @@ test("--out must be a new or empty directory, and an existing one is left alone"
   fs.mkdirSync(ctx.out);
   fs.writeFileSync(path.join(ctx.out, "keep.txt"), "mine");
   const file = path.join(ctx.root, "elsewhere.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
+  writeAudio(file);
   const r = spawnSync("node", [CLIENT, file, "--out", ctx.out], { env: ctx.env, encoding: "utf8" });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /new or empty directory/);
@@ -324,16 +345,16 @@ test("--out must be a new or empty directory, and an existing one is left alone"
   assert.deepEqual(sshCommands(ctx), [], "refused before any ssh call");
 });
 
-test("an unknown mini iCloud sync state also warns", () => {
+test("an unknown mini iCloud sync state also warns", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "talk.m4a");
-  fs.writeFileSync(file, "synthetic-audio");
+  writeAudio(file);
   const r = runClient(ctx, [file], { CYCLONE_TEST_BRCTL_STATUS: "" });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.report.remote.icloud_warning, /sync state unknown/);
 });
 
-test("a non-numeric GC hours setting never reaches the remote command", () => {
+test("a non-numeric GC hours setting never reaches the remote command", LOCAL, () => {
   const ctx = setup();
   const r = runClient(ctx, ["https://www.youtube.com/watch?v=vid123"], { CYCLONE_TRANSCRIBE_GC_HOURS: "48; touch /tmp/pwned" });
   assert.equal(r.status, 0, r.stderr);
@@ -342,10 +363,10 @@ test("a non-numeric GC hours setting never reaches the remote command", () => {
 });
 
 // ---- wiki 交接單（#49）----
-test("a remote run writes exactly one wiki handoff on the MacBook, and so does the local fallback", () => {
+test("a remote run writes exactly one wiki handoff on the MacBook, and so does the local fallback", LOCAL, () => {
   const ctx = setup();
   const file = path.join(ctx.inbox, "meeting.mp4");
-  fs.writeFileSync(file, "synthetic-video");
+  writeAudio(file);
   const r = runClient(ctx, [file]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.report.executed_on, "mini-test");
@@ -358,7 +379,7 @@ test("a remote run writes exactly one wiki handoff on the MacBook, and so does t
 
   const local = setup();
   const f2 = path.join(local.inbox, "meeting.mp4");
-  fs.writeFileSync(f2, "synthetic-video");
+  writeAudio(f2);
   const l = runClient(local, [f2], { FAKE_SSH_DOWN: "1" });
   assert.equal(l.status, 0, l.stderr);
   assert.equal(l.report.executed_on, "local");
@@ -366,7 +387,7 @@ test("a remote run writes exactly one wiki handoff on the MacBook, and so does t
 
   const off = setup();
   const f3 = path.join(off.inbox, "meeting.mp4");
-  fs.writeFileSync(f3, "synthetic-video");
+  writeAudio(f3);
   const o = runClient(off, [f3, "--no-handoff"]);
   assert.equal(o.status, 0, o.stderr);
   assert.equal(fs.existsSync(off.toWiki), false);

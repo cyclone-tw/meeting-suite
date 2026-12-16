@@ -163,12 +163,17 @@ export function describeCraig(zip, env = process.env) {
   return { zip, file: path.basename(zip), start: info.start, tracks: info.tracks.map((t) => ({ n: t.n, user: t.user, name: names[t.user] || "" })) };
 }
 
-// 在這些資料夾裡找錄音時間對得上這支影片的 craig-*.zip（影片開始時間看 OBS 檔名，沒有就看建立時間）
+// 影片開始錄的時間：看 OBS 檔名，沒有就看建立時間；都拿不到是 null
+export function videoStart(video) {
+  const start = startFromName(path.basename(video));
+  if (start !== null) return start;
+  try { const st = fs.statSync(video); return st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs; } catch { return null; }
+}
+
+// 在這些資料夾裡找錄音時間對得上這支影片的 craig-*.zip
 export function findCraig(video, dirs, durationMs, env = process.env) {
-  let start = startFromName(path.basename(video));
-  if (start === null) {
-    try { const st = fs.statSync(video); start = st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs; } catch { return null; }
-  }
+  const start = videoStart(video);
+  if (start === null) return null;
   const zips = [];
   for (const dir of dirs) {
     let names = [];
@@ -217,7 +222,12 @@ export function envelopeOf(file, { signal } = {}) {
 export async function loadCraig(zip, video, work, { envelope = envelopeOf, signal } = {}) {
   const craig = unpackCraig(zip, work);
   const [videoEnv, ...trackEnvs] = await Promise.all([envelope(video, { signal }), ...craig.tracks.map((t) => envelope(t.file, { signal }))]);
-  const align = alignTracks(videoEnv, trackEnvs);
+  // 先在兩邊開始時間推出的位移附近找（影片可能比 Craig 晚很久才開始錄，#233）；對不上再照舊從 0 附近找
+  //（影片的建立時間可能是複製檔案的時間，不是錄影時間）
+  const start = videoStart(video);
+  const expected = start !== null && Number.isFinite(craig.start) ? start - craig.start : NaN;   // 影片晚多久開始
+  let align = alignTracks(videoEnv, trackEnvs, Number.isFinite(expected) ? { centerMs: expected } : {});
+  if (!aligned(align) && Number.isFinite(expected)) align = alignTracks(videoEnv, trackEnvs);
   if (!aligned(align)) throw new Error(`影片和分軌對不起來（相關 ${align.corr}、突出度 ${align.peak_z}），是不是拿錯場的 zip？`);
   return { craig, videoEnv, trackEnvs, align };
 }

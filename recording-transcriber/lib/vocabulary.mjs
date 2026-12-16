@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { wikiGetContent } from "./wiki-cli.mjs";
+import { wikiReadSync } from "./wiki.mjs";
 
 // Literal {wrong: right} vocabulary for transcripts.
 //
@@ -172,14 +172,14 @@ export function classifyZeroTypeCandidates({
 // ---- vocabulary notes live in the user's wiki (#197) ---------------------------
 
 // The passwd home, not $HOME: agents that run with their own HOME still find
-// the wiki tool and the cache under the account's real home.
+// the wiki MCP headers helper and the cache under the account's real home.
 // CYCLONE_ASR_OWNER_HOME exists for tests.
 export function ownerHome() {
   return process.env.CYCLONE_ASR_OWNER_HOME || os.userInfo().homedir;
 }
 
-// 兩篇詞彙筆記（共用詞彙表、人名詞彙）都放在使用者的 wiki，wiki 不在這台電腦上：每次透過 wiki 工具讀
-// （lib/wiki-cli.mjs），讀到的存一份在本機。
+// 兩篇詞彙筆記（共用詞彙表、人名詞彙）都放在使用者的 wiki，wiki 不在這台電腦上：透過 wiki MCP 讀
+// （lib/wiki.mjs，#212），讀到的連同 wiki 給的 version 存一份在本機。
 //   - NOTE_TTL_MS 之內直接用存的那份，不再問 wiki（一次轉錄會起好幾個程序，每個都要讀）。
 //   - 過了就再問；問不到時，存的那份還在 NOTE_STALE_MS 之內就先用，但一定說它不是最新的。
 //   - 再舊、或從來沒讀到過：詞彙未載入，說出來。轉錄照跑，不因此失敗。
@@ -190,48 +190,49 @@ export function noteCacheDir(home = ownerHome()) {
   return path.join(home, "Library", "Caches", "recording-transcriber", "vocabulary");
 }
 
-// 換了工具或換了筆記就是另一份：別支工具存的不能拿來用
-const cacheFile = (dir, { bin, note }) => path.join(dir, `${createHash("sha256").update(`${bin}\0${note}`).digest("hex").slice(0, 24)}.json`);
+// 換了 wiki（網址）或換了筆記就是另一份：別的 wiki 存的不能拿來用
+const cacheFile = (dir, { wiki, note }) => path.join(dir, `${createHash("sha256").update(`${wiki.url}\0${note}`).digest("hex").slice(0, 24)}.json`);
 
 function readCache(file, source) {
   try {
     const j = JSON.parse(fs.readFileSync(file, "utf8"));
     const at = Date.parse(j?.fetched_at);
-    return j?.note === source.note && typeof j.raw === "string" && Number.isFinite(at) ? { raw: j.raw, at } : null;
+    return j?.note === source.note && typeof j.raw === "string" && Number.isFinite(at) ? { raw: j.raw, at, version: typeof j.wiki_version === "string" ? j.wiki_version : "" } : null;
   } catch {
     return null;
   }
 }
 
 // 存不了（磁碟滿、資料夾不能寫）不影響這次：讀到的照用，下次再問 wiki
-function writeCache(file, source, raw, now) {
+function writeCache(file, source, raw, version, now) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, note: source.note, fetched_at: new Date(now).toISOString(), raw }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, note: source.note, wiki_version: version, fetched_at: new Date(now).toISOString(), raw }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch { /* 見上 */ }
 }
 
-export function dropNoteCache({ note, bin, cacheDir = noteCacheDir() }) {
-  fs.rmSync(cacheFile(cacheDir, { bin, note }), { force: true });
+export function dropNoteCache({ note, wiki, cacheDir = noteCacheDir() }) {
+  fs.rmSync(cacheFile(cacheDir, { wiki, note }), { force: true });
 }
 
-// 回傳 { state: "fresh" | "cached", raw, ageMs }、{ state: "stale", raw, ageMs, reason }（問不到、用舊的）
-// 或 { state: "unavailable", reason }
-export function readWikiNote({ note, bin, cacheDir = noteCacheDir(), now = Date.now(), ttlMs = NOTE_TTL_MS, staleMs = NOTE_STALE_MS, timeoutMs, env, get = wikiGetContent }) {
-  const file = cacheFile(cacheDir, { bin, note });
+// wiki 是 lib/wiki.mjs 的設定 { url, helper }。
+// 回傳 { state: "fresh" | "cached", raw, version, ageMs }、{ state: "stale", raw, version, ageMs, reason }（問不到、用舊的）
+// 或 { state: "unavailable", reason }。version 是 wiki 給的筆記版本（內容雜湊），舊快取沒有時是 ""
+export function readWikiNote({ note, wiki, cacheDir = noteCacheDir(), now = Date.now(), ttlMs = NOTE_TTL_MS, staleMs = NOTE_STALE_MS, timeoutMs, env, get = wikiReadSync }) {
+  const file = cacheFile(cacheDir, { wiki, note });
   const cached = readCache(file, { note });
   const age = cached ? now - cached.at : Infinity;
-  if (cached && age >= 0 && age < ttlMs) return { state: "cached", raw: cached.raw, ageMs: age };
-  const r = get(bin, note, { ...(timeoutMs ? { timeoutMs } : {}), ...(env ? { env } : {}) });
+  if (cached && age >= 0 && age < ttlMs) return { state: "cached", raw: cached.raw, version: cached.version, ageMs: age };
+  const r = get(wiki, note, { ...(timeoutMs ? { timeoutMs } : {}), ...(env ? { env } : {}) });
   // 成功卻沒有內容不算讀到（不存起來，免得接下來十分鐘都當成一篇空的筆記）
-  if (r.ok && r.stdout.trim()) {
-    writeCache(file, { note }, r.stdout, now);
-    return { state: "fresh", raw: r.stdout, ageMs: 0 };
+  if (r.ok && r.content.trim()) {
+    writeCache(file, { note }, r.content, r.version, now);
+    return { state: "fresh", raw: r.content, version: r.version, ageMs: 0 };
   }
-  const reason = r.ok ? "wiki 工具沒有回內容" : r.reason;
-  if (cached && age >= 0 && age <= staleMs) return { state: "stale", raw: cached.raw, ageMs: age, reason };
+  const reason = r.ok ? "wiki 回的筆記是空的" : r.reason;
+  if (cached && age >= 0 && age <= staleMs) return { state: "stale", raw: cached.raw, version: cached.version, ageMs: age, reason };
   return { state: "unavailable", reason };
 }
 
@@ -242,7 +243,7 @@ function ageText(ms) {
 }
 
 // source 是個人設定算出來的（lib/asr-profile.mjs 的 vocabularySource）：null＝沒設定（不出聲）；
-// { problem }＝設定了但不能用；{ note, bin }＝從 wiki 讀。
+// { problem }＝設定了但不能用；{ note, wiki }＝從 wiki 讀。
 // 回傳 { state: "absent" | "unavailable" } 或 { state: "loaded" | "stale", raw, ageMs }。提示只說哪一篇、為什麼，不印筆記內容
 function loadNote(label, source, { warn = defaultWarn, ...opts }) {
   if (!source) return { state: "absent" };
@@ -250,7 +251,7 @@ function loadNote(label, source, { warn = defaultWarn, ...opts }) {
     warn(`[vocabulary] 詞彙未載入：${label}（${source.problem}）`);
     return { state: "unavailable" };
   }
-  const r = readWikiNote({ ...opts, note: source.note, bin: source.bin });
+  const r = readWikiNote({ ...opts, note: source.note, wiki: source.wiki });
   if (r.state === "unavailable") {
     warn(`[vocabulary] 詞彙未載入：${label}讀不到（${r.reason}）`);
     return { state: "unavailable" };

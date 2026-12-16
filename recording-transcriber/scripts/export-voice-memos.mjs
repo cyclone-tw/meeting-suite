@@ -385,7 +385,7 @@ function writeReadme(outDir, opts, recordings) {
     `cd ${TOOL_DIR}`,
   );
   for (const item of recordings) {
-    lines.push(`pnpm run transcript -- "${path.join(outDir, item.exported_path)}" --engine mlx`);
+    lines.push(`pnpm run transcript -- "${path.join(outDir, item.exported_path)}" --engine local`);
   }
   lines.push("```", "");
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; worker-src 'self' blob: data:; connect-src 'self' https://api.soniox.com wss://stt-rt.soniox.com https://*.api.cognitive.microsoft.com wss://*.stt.speech.microsoft.com https://www.googleapis.com; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; worker-src 'self' blob: data:; connect-src 'self' https://api.soniox.com wss://stt-rt.soniox.com https://*.api.cognitive.microsoft.com wss://*.stt.speech.microsoft.com https://www.googleapis.com https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com https://api.openai.com; object-src 'none'; base-uri 'none'; form-action 'self'">
 <!-- API 位址（#106）：空的＝同源（主機自己送網頁）；部署到 Cloudflare Pages 時由 deploy/build-pages.py 填入主機 API 的來源 -->
 <meta name="scribe-api" content="">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -36,6 +36,7 @@ if (UI_LANG === "en") { document.documentElement.classList.add("i18n-wait"); set
 <script src="/shared/md.js"></script>
 <script src="/shared/ext.js"></script>
 <script src="/shared/recap-files.js"></script>
+<script src="/shared/asr-prices.js"></script>
 <style>
   /* 色彩：中性底、墨綠 accent、錄音紅；預設暗色，標題列可切亮色（#127，記在 localStorage 的 ms.theme） */
   :root {
@@ -148,6 +149,9 @@ if (UI_LANG === "en") { document.documentElement.classList.add("i18n-wait"); set
   .vault-list li { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); }
   .vault-list .vn { font-weight:600; min-width:64px; }
   .vault-list .vk { flex:1; min-width:120px; color:var(--muted); font-size:14px; }
+  .vault-list .vp { flex-basis:100%; order:9; color:var(--muted); font-size:12px; }
+  .vault-list .gm-models { flex-basis:100%; display:flex; flex-wrap:wrap; gap:8px 16px; }
+  .vault-list .gm-models label { display:flex; flex-direction:column; gap:2px; font-size:13px; color:var(--muted); }
   #vaultNote.err { color:var(--warn); }
   .text-in, select.sel { width:100%; min-height:44px; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--fg); font-size:16px; }
   .text-in:focus, select.sel:focus { border-color:var(--accent); outline:none; box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
@@ -674,7 +678,7 @@ if (UI_LANG === "en") { document.documentElement.classList.add("i18n-wait"); set
       <label class="switch"><span class="txt"><b>AI 整理</b><small>校正錯字、寫段落重點與會後總結（Claude）</small></span><input type="checkbox" id="ai" checked></label>
       <label class="switch"><span class="txt"><b>錄下音檔</b><small>結束後可以一起存到 Drive</small></span><input type="checkbox" id="keepAudio" checked></label>
       <label class="switch"><span class="txt"><b>停頓分段</b><small>依停頓換行；講者辨識會變差</small></span><input type="checkbox" id="ep" checked></label>
-      <label class="switch" id="azDiarBox" hidden><span class="txt"><b>Azure 講者分離</b><small>分辨不同講者；費用約 US$1.2／小時（一般約 US$1）</small></span><input type="checkbox" id="azDiar"></label>
+      <label class="switch" id="azDiarBox" hidden><span class="txt"><b>Azure 講者分離</b><small id="azDiarNote">分辨不同講者</small></span><input type="checkbox" id="azDiar"></label>
     </div>
     </section>
   </section>
@@ -975,7 +979,7 @@ function setRecording(on) {
       const sec = Math.round((Date.now() - startedAt) / 1000);
       $("lampText").textContent = cut ? _("收音中斷") : `REC ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
       if ($("status").className !== "err") {
-        setStatus(CLOUD.has(engineNow) ? _("錄音中，約 US${v}", { v: (sec / 3600 * ASR[engineNow].price()).toFixed(3) }) : _("錄音中，本機辨識（免費）每 5～10 秒出一段{v}", { v: localMs ? _("，上一段辨識 {v} 秒", { v: (localMs / 1000).toFixed(1) }) : "" }));
+        setStatus(CLOUD.has(engineNow) ? (ASR[engineNow].price() == null ? _("錄音中（沒有價格資料，無法估算）") : _("錄音中，約 US${v}", { v: (sec / 3600 * ASR[engineNow].price()).toFixed(3) })) : _("錄音中，本機辨識（免費）每 5～10 秒出一段{v}", { v: localMs ? _("，上一段辨識 {v} 秒", { v: (localMs / 1000).toFixed(1) }) : "" }));
       }
     };
     tick();
@@ -1359,8 +1363,25 @@ function showAiStatus(ev) {
 }
 
 // ---- 本場用量：Soniox 依錄音時間估算；Claude 用訂閱額度，顯示 Claude Code 回報的 tokens 與 API 等值金額 ----
-const SONIOX_USD_PER_HOUR = 0.12;   // stt-rt-v5 即時，soniox.com/pricing（2026-10-20）
-const USD_TWD = 32;                 // 2026-10 約 31.5～32.4，只做估算
+// ---- 價格（#238）：全部來自 web/shared/asr-prices.js；價格變了只改那個檔（並在 docs/pricing.md 記查核紀錄），不用改程式 ----
+const PRICES = window.AsrPrices || null;
+const USD_TWD = PRICES?.usd_twd || 32;   // 只做估算
+// 某家某種用法（live／live_diarization／file）的價格項目；價格表沒載到或沒有這一項時是 null，畫面寫「沒有價格資料」
+const priceOf = (engine, mode) => PRICES?.engines?.[engine]?.[mode] || null;
+const perHour = (engine, mode) => { const v = priceOf(engine, mode)?.usd_per_hour; return typeof v === "number" && v >= 0 ? v : null; };
+// 即時轉錄這一刻用的是哪一種價格（Azure 開講者分離另外計價）
+const liveMode = (engine) => (engine === "azure" && $("azDiar").checked ? "live_diarization" : "live");
+// 這一場各家送出去的音訊長度（毫秒），中途換服務也分開算；key 是「引擎:用法」
+let asrSpend = new Map(), importUsage = null;   // importUsage：Gemini 匯入檔案回傳的實際 token 數
+function spendAdd(engine, mode, ms) { const k = `${engine}:${mode}`; asrSpend.set(k, (asrSpend.get(k) || 0) + ms); }
+// 跟著暫存存起來（#238）：重新整理後接回、再接續錄，前面那段的費用才不會不見。匯入檔案記成「引擎:file」整個檔的長度
+function spendMeta() {
+  const spend = new Map(asrSpend);
+  if (meetingImported && ASR[engineNow] && totalMs) spend.set(`${engineNow}:file`, totalMs);
+  const out = spend.size ? { asr_spend: Object.fromEntries([...spend].map(([k, v]) => [k, Math.round(v)])) } : {};
+  if (importUsage) out.asr_tokens = { audio_in: importUsage.audio_in, text_out: importUsage.text_out };
+  return out;
+}
 let aiUsage = null, extraUsage = null;   // 這場會議程序的累計值；會後重新產生總結、會議紀錄另開程序，另外加總
 function addUsage(a, b) {
   if (!b) return a;
@@ -1369,22 +1390,44 @@ function addUsage(a, b) {
   return out;
 }
 const money = (usd) => _("US${v}（NT${v2}）", { v: usd < 0.1 ? usd.toFixed(3) : usd.toFixed(2), v2: (usd * USD_TWD).toFixed(usd * USD_TWD < 10 ? 1 : 0) });
+const MODE_LABEL = { live: _("即時"), live_diarization: _("即時、分講者"), file: _("匯入") };
+// 一家的費用：有實際 token 數就照 token 單價算，沒有就照長度乘每小時價格。回 { usd, basis }；沒有價格資料時 usd 是 null
+function asrCost(engine, mode, ms, tokens = null) {
+  const p = priceOf(engine, mode), name = `${ASR[engine]?.label || engine} ${MODE_LABEL[mode] || mode}`;
+  if (tokens && p?.tokens) {
+    const usd = (tokens.audio_in * p.tokens.audio_in + tokens.text_out * p.tokens.text_out) / 1e6;
+    return { usd, basis: _("{name}：輸入音訊 {a} token × US${pa}、輸出 {o} token × US${po}（每 100 萬 token，{d} 查核）",
+      { name, a: tokens.audio_in.toLocaleString(), pa: p.tokens.audio_in, o: tokens.text_out.toLocaleString(), po: p.tokens.text_out, d: p.checked }) };
+  }
+  const h = perHour(engine, mode);
+  if (h == null) return { usd: null, basis: _("{name}：價格表沒有這一項", { name }) };
+  return { usd: ms / 3600000 * h, basis: _("{name}：{min} 分鐘 × 每小時 US${h}（{d} 查核）", { name, min: (ms / 60000).toFixed(1), h, d: p.checked }) };
+}
 const tokCount = (n) => n < 10000 ? String(n) : UI_LANG === "en" ? `${(n / 1000).toFixed(n < 100000 ? 1 : 0)}k` : `${(n / 10000).toFixed(1)} 萬`;   // 不翻：中文用萬、英文用 k
 function renderUsage() {
   const el = $("usageNote");
   const ms = totalMs || durationMs, secs = Math.round(ms / 1000), min = Math.floor(secs / 60), sec = secs % 60;
   if (phase !== "done" || (!ms && engineNow !== "transcript")) { el.hidden = true; return; }
   const parts = ms ? [_("錄音 {min} 分 {sec} 秒", { min, sec })] : [];
+  // 轉錄費（#238）：每一家各算一行。匯入檔案照整個檔；現場錄音照各家實際送出的長度；
+  // 重新整理後接回的舊場次沒有分段紀錄，就用這場的引擎乘總長度
+  const costs = [];
   if (engineNow === "transcript") parts.push(_("匯入逐字稿，沒有轉錄費"));
-  else if (engineNow === "soniox") parts.push(_("Soniox 約 {v}", { v: money(ms / 3600000 * (meetingImported ? SONIOX_ASYNC_USD_PER_HOUR : SONIOX_USD_PER_HOUR)) }));
-  else if (engineNow === "azure") parts.push(_("Azure 約 {v}", { v: money(ms / 3600000 * ASR.azure.price()) }));
+  else if (meetingImported && ASR[engineNow]) costs.push([engineNow, asrCost(engineNow, "file", ms, engineNow === "gemini" ? importUsage : null)]);
+  else if (asrSpend.size) for (const [k, v] of asrSpend) { const [e, m] = k.split(":"); if (ASR[e]) costs.push([e, asrCost(e, m, v, k === "gemini:file" ? importUsage : null)]); }
+  else if (ASR[engineNow]) costs.push([engineNow, asrCost(engineNow, liveMode(engineNow), ms)]);
   else if (engineNow) parts.push(_("本機辨識不另計費"));
+  for (const [e, c] of costs) parts.push(c.usd == null ? _("{name}：沒有價格資料，無法估算", { name: ASR[e].label }) : _("{name} 約 {v}", { name: ASR[e].label, v: money(c.usd) }));
+  const basis = costs.map(([, c]) => c.basis);
+  el.title = basis.join("\n");
   const u = addUsage(aiUsage, extraUsage);
   if (u && u.calls) {
     const total = u.input + u.output + u.cache_write + u.cache_read;
     parts.push(_("Claude {calls} 次、{v} tokens，API 等值約 {v2}，用訂閱額度不另付費", { calls: u.calls, v: tokCount(total), v2: money(u.cost_usd) }));
-    el.title = _("輸入 {input}、輸出 {output}、寫入快取 {cache_write}、讀取快取 {cache_read} tokens；匯率以 1 美元 {USD_TWD} 元估算", { input: u.input, output: u.output, cache_write: u.cache_write, cache_read: u.cache_read, USD_TWD });
+    basis.push(_("Claude：輸入 {input}、輸出 {output}、寫入快取 {cache_write}、讀取快取 {cache_read} tokens", { input: u.input, output: u.output, cache_write: u.cache_write, cache_read: u.cache_read }));
   }
+  basis.push(_("匯率以 1 美元 {USD_TWD} 元估算；價格表見 docs/pricing.md", { USD_TWD }));
+  el.title = basis.join("\n");
   el.textContent = _("本場用量：") + parts.join("・");
   el.hidden = false;
 }
@@ -1718,17 +1761,21 @@ const ASR_URLS = {
   sonioxWs: "wss://stt-rt.soniox.com/transcribe-websocket",
   sonioxApi: "https://api.soniox.com/v1",   // 匯入檔案的非即時轉錄（#114）
   azureToken: (region) => `https://${region}.api.cognitive.microsoft.com/sts/v1.0/issueToken`,
+  // 只能匯入檔案的三家（#231）：金鑰只送到這裡
+  gemini: "https://generativelanguage.googleapis.com",
+  geminiWs: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
+  groq: "https://api.groq.com/openai/v1",
+  openai: "https://api.openai.com/v1",
 };
 const AZURE_SDK = "/vendor/azure-speech-sdk-1.52.0.bundle-min.js";
-const AZURE_USD_PER_HOUR = 1.0, AZURE_DIAR_USD_PER_HOUR = 1.2;   // 東亞 S1 即時／對話轉錄，prices.azure.com（2026-10-23）
-const CLOUD = new Set(["soniox", "azure"]);
+const CLOUD = new Set(["soniox", "azure", "gemini"]);   // 可以即時轉錄的雲端服務
 let keyMode = "server";   // 伺服器 /api/engines 說的：server＝/token 發臨時金鑰，client＝金鑰在這台裝置
 // asr：目前的轉錄連線；asrGen：換連線時遞增，舊連線晚到的事件就丟掉；asrPending：換服務途中先收著的音訊
 let asr = null, asrGen = 0, asrPending = null, asrFailed = new Set();
 
 // 金鑰保管箱：隨機產生的資料金鑰加密每一筆服務金鑰；資料金鑰再用密語（PBKDF2）或 passkey（WebAuthn PRF）各包一份
 const VAULT_AAD = new TextEncoder().encode("meeting-scribe-vault-v1");
-const PBKDF2_ITER = 600000, VAULT_IDLE_MS = 30 * 60 * 1000;
+const PBKDF2_ITER = 600000, VAULT_IDLE_MS = 4 * 60 * 60 * 1000;   // 4 小時（Cyclone 2026-12-02；原本 30 分鐘太常要重新解鎖）
 const vault = { rec: null, dek: null, secrets: null, lastUse: 0, loaded: false, broken: false };
 const te = new TextEncoder(), td = new TextDecoder();
 const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -1861,7 +1908,7 @@ async function vaultUnlockPasskey() {
   await vaultOpenWith(raw);
 }
 
-// 閒置 30 分鐘自動上鎖；錄音中不鎖（換服務、Azure 續 token 都要用到金鑰）
+// 閒置 4 小時（VAULT_IDLE_MS）自動上鎖；錄音中不鎖（換服務、Azure 續 token 都要用到金鑰）
 for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => { if (vault.dek) vault.lastUse = Date.now(); }, { passive: true, capture: true });
 setInterval(() => {
   if (!vault.dek) return;
@@ -1908,7 +1955,7 @@ const ASR = {
   soniox: {
     label: "Soniox",
     fields: [{ id: "key", label: "API key" }],
-    price: () => SONIOX_USD_PER_HOUR,
+    price: () => perHour("soniox", "live"),
     test: (c) => sonioxMint(c.key, 10),
     async credential() {
       if (keyMode !== "client") {
@@ -1962,7 +2009,7 @@ const ASR = {
   azure: {
     label: "Azure",
     fields: [{ id: "key", label: _("金鑰（KEY 1 或 KEY 2）") }, { id: "region", label: _("區域"), plain: true }],
-    price: () => ($("azDiar").checked ? AZURE_DIAR_USD_PER_HOUR : AZURE_USD_PER_HOUR),
+    price: () => perHour("azure", liveMode("azure")),
     test: (c) => azureToken(c),
     async credential() {
       const c = needCred("azure");
@@ -2026,7 +2073,359 @@ const ASR = {
       };
     },
   },
+  // 下面三家只能匯入檔案（#231）：沒有 credential()／open()，用 file() 轉一段音檔，回 [{ text, start, end, speaker }]（毫秒、從這段開頭算）
+  // Gemini（#231、#236）：即時轉錄用 Live API（兩條連線輪流），匯入檔案用 Files API；模型可以在「轉錄設定」選
+  gemini: {
+    label: "Gemini",
+    fields: [{ id: "key", label: "API key" }],
+    price: () => perHour("gemini", importing || meetingImported ? "file" : "live"),
+    test: (c) => fileFetch("Gemini", `${ASR_URLS.gemini}/v1beta/models/${geminiModel("live")}`, { headers: { "x-goog-api-key": c.key } }),
+    // 先換一張可以開兩條連線的短效金鑰：金鑰錯了在開麥克風之前就知道
+    async credential() { return { token: await geminiToken(needCred("gemini").key, 2) }; },
+    open: geminiLive,
+    file: geminiFile,
+  },
+  groq: {
+    label: "Groq",
+    fields: [{ id: "key", label: "API key" }],
+    fileOnly: true,
+    price: () => perHour("groq", "file"),
+    test: (c) => fileFetch("Groq", `${ASR_URLS.groq}/models`, { headers: { Authorization: "Bearer " + c.key } }),
+    file: (c, blob, ctx) => whisperFile("Groq", ASR_URLS.groq, GROQ_MODEL, c, blob, ctx),
+  },
+  openai: {
+    label: "OpenAI",
+    fields: [{ id: "key", label: "API key" }],
+    fileOnly: true,
+    price: () => perHour("openai", "file"),
+    test: (c) => fileFetch("OpenAI", `${ASR_URLS.openai}/models`, { headers: { Authorization: "Bearer " + c.key } }),
+    file: (c, blob, ctx) => whisperFile("OpenAI", ASR_URLS.openai, OPENAI_MODEL, c, blob, ctx),
+  },
 };
+
+// ---- 只能匯入檔案的雲端服務（#231）：Gemini、Groq、OpenAI ----
+// 主機把轉好的 m4a 切成 25 分鐘一段（/api/import/audio?start_ms=&dur_ms=），瀏覽器逐段送出，時間加回這段的起點後交回主機
+const FILE_ASR = new Set(["gemini", "groq", "openai"]);   // 匯入檔案由瀏覽器分段送出的服務
+const FILE_ONLY = new Set(["groq", "openai"]);             // 只能匯入檔案（沒有即時串流）
+const FILE_TAIL_MS = 60 * 1000;
+let FILE_PART_MS = 25 * 60 * 1000;   // e2e 會改短來測分段。Gemini 開逐字時間一次最多 30 分鐘（超過會默默截斷）；48 kbps 一段約 9 MB，也在 Groq／OpenAI 的 25 MB 內
+// 價格都在 web/shared/asr-prices.js（#238）
+// 模型（#236）：跟 ZeroType 一樣可以選；選單用金鑰向 Google 查名稱含 transcribe 的模型。選擇不是秘密，放 localStorage
+const GEMINI_DEFAULT = { live: "gemini-3.5-transcribe-live", file: "gemini-3.5-transcribe" };
+const GEMINI_MODEL_RE = /^gemini-[a-z0-9.-]{1,60}$/;
+function geminiModel(kind) {
+  const v = store.get("ms.gemini." + kind, "");
+  return GEMINI_MODEL_RE.test(v) ? v : GEMINI_DEFAULT[kind];
+}
+const GROQ_MODEL = "whisper-large-v3";
+// OpenAI 新的 gpt-transcribe 不回時間點，所以用 whisper-1；whisper-1 預計 2027-02-26 停用，到時要換
+const OPENAI_MODEL = "whisper-1";
+const WHISPER_PROMPT = "以下是台灣的會議錄音，使用繁體中文。";   // 不翻：給辨識模型的提示，讓它輸出繁體
+
+function fileAsrError(name, status) {
+  if (status === 401 || status === 403) return _("{v} 金鑰無效或沒有權限（到「轉錄設定」檢查）", { v: name });
+  if (status === 402) return _("{v} 帳戶餘額不足", { v: name });
+  if (status === 413) return _("{v} 不收這麼大的檔案", { v: name });
+  if (status === 429) return _("{v} 目前太忙或超過用量上限，請稍後再試", { v: name });
+  return _("{v} 回應 {status}", { v: name, status });
+}
+async function fileFetch(name, url, init = {}) {
+  let r;
+  try { r = await fetch(url, init); } catch (e) {
+    if (e.name === "AbortError") throw e;
+    throw Object.assign(new Error(_("連不到 {v}", { v: name })), { transient: true });
+  }
+  if (!r.ok) throw Object.assign(new Error(fileAsrError(name, r.status)), { transient: r.status >= 500 || r.status === 429 });
+  return r;
+}
+// 「1.200s」→ 1200 毫秒
+const secMs = (s) => { const v = parseFloat(String(s ?? "")); return Number.isFinite(v) && v >= 0 ? Math.round(v * 1000) : null; };
+
+async function geminiFile(c, blob, ctx) {
+  const base = ASR_URLS.gemini, h = { "x-goog-api-key": c.key }, signal = ctx.signal;
+  ctx.stage("upload_stt");
+  // Files API 的可續傳上傳：先拿上傳網址，再一次送完
+  const st = await fileFetch("Gemini", `${base}/upload/v1beta/files`, { method: "POST", signal, body: JSON.stringify({ file: { display_name: "meeting-scribe" } }),
+    headers: { ...h, "Content-Type": "application/json", "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
+      "X-Goog-Upload-Header-Content-Length": String(blob.size), "X-Goog-Upload-Header-Content-Type": "audio/mp4" } });
+  const up = st.headers.get("X-Goog-Upload-URL") || "";
+  if (!up.startsWith(base + "/")) throw new Error(_("Gemini 沒有給上傳網址"));   // 金鑰只送到寫死的網址
+  const fr = await fileFetch("Gemini", up, { method: "POST", signal, body: blob, headers: { ...h, "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize" } });
+  let file = (await fr.json().catch(() => ({}))).file;
+  if (!file || typeof file.uri !== "string" || !/^files\/[A-Za-z0-9_-]+$/.test(file.name || "")) throw new Error(_("Gemini 沒有回傳檔案代碼"));
+  // Gemini 會留 48 小時：轉完、失敗或取消都刪掉（刪不掉不擋結果）
+  const name = file.name;
+  ctx.cleanup(() => fetch(`${base}/v1beta/${name}`, { method: "DELETE", headers: h }).catch(() => {}));
+  for (let i = 0; file.state === "PROCESSING"; i++) {
+    if (i >= 60) throw new Error(_("Gemini 處理音檔太久"));
+    await waitMs(2000, signal);
+    file = await (await fileFetch("Gemini", `${base}/v1beta/${name}`, { signal, headers: h })).json();
+  }
+  if (file.state && file.state !== "ACTIVE") throw new Error(_("Gemini 處理音檔失敗（{v}）", { v: String(file.state).slice(0, 40) }));
+  ctx.stage("transcribing");
+  // store:false：轉錄結果不留在 Google；開逐字時間就不能帶專有名詞（Gemini 的限制），講者分開標
+  const r = await fileFetch("Gemini", `${base}/v1beta/interactions`, { method: "POST", signal, headers: { ...h, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "models/" + geminiModel("file"), store: false, input: [{ type: "audio", uri: file.uri, mime_type: "audio/mp4" }],
+      generation_config: { transcription_config: { language_codes: ["cmn-Hant-TW"],
+        mode: { type: "verbatim", diarization_mode: "speaker", timestamp_granularities: ["word"] } } } }) });
+  const res = await r.json().catch(() => ({}));
+  if (res.status !== "completed") throw new Error(_("Gemini 轉錄失敗（{v}）", { v: String(res.status || res.error?.message || "?").slice(0, 80) }));
+  // 實際用量（#238）：費用照 token 單價算
+  const u = res.usage || {};
+  // 音訊輸入與文字輸出兩個數字都要有，才算這一段回報了用量；缺一個就不算，整場改照長度估，不會少算
+  const audioIn = (u.input_tokens_by_modality || []).filter((x) => x.modality === "audio" && Number.isFinite(x.tokens));
+  if (audioIn.length && Number.isFinite(u.total_output_tokens) && u.total_output_tokens >= 0) {
+    ctx.usage?.({ audio_in: audioIn.reduce((n, x) => n + x.tokens, 0), text_out: u.total_output_tokens });
+  }
+  const out = [];
+  for (const step of res.steps || []) for (const ct of step.content || []) {
+    if (ct.type !== "text") continue;
+    for (const a of ct.annotations || []) {
+      if (a.type !== "word_info" || typeof a.text !== "string" || !a.text) continue;
+      const spk = /^spk:(\d{1,3})$/.exec(a.speaker || "");
+      out.push({ text: a.text, start: secMs(a.start_offset), end: secMs(a.end_offset), speaker: spk ? Number(spk[1]) + 1 : undefined });
+    }
+  }
+  return out;
+}
+// ---- Gemini 即時轉錄（#236）----
+// Live API 一條連線一次只整理一段：整理上一段的那幾秒，新來的聲音會被漏掉（2026-12-02 實測，60 秒只轉出 4 句）。
+// 所以開兩條連線輪流：關掉伺服器的自動斷句，由這裡在停頓處（或最長 GEMINI_TURN_MAX_MS）結束一段、換另一條收音，
+// 一條在整理時另一條接著聽。實測 60 秒 8 段全部收到、每段講完約 2 秒出字。
+// 金鑰：主金鑰只用來換短效金鑰（POST auth_tokens，送到寫死的網址）；連線只帶短效金鑰
+let GEMINI_TURN_MIN_MS = 4000, GEMINI_TURN_MAX_MS = 12000;   // e2e 會改短
+const GEMINI_QUIET_MS = 300, GEMINI_QUIET_RMS = 400;          // 停頓：連續 300 ms 音量低於這個值（16 位元 PCM 的 RMS）
+let GEMINI_ROTATE_MS = 8 * 60 * 1000;                         // 一條連線最多 10 分鐘：用 8 分鐘就趁它閒著換新的（e2e 會改短）
+const GEMINI_CONNECT_MS = 10000;                              // 連線這麼久還沒準備好就當作失敗
+let GEMINI_FINAL_WAIT_MS = 15000;                             // 一段結束後這麼久沒結果：那條連線換掉，這段當作只有已收到的字（e2e 會改短）
+async function geminiToken(key, uses) {
+  const now = Date.now();
+  let r;
+  try {
+    r = await fetch(`${ASR_URLS.gemini}/v1beta/auth_tokens`, { method: "POST", headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ uses, expireTime: new Date(now + 30 * 60000).toISOString(), newSessionExpireTime: new Date(now + 2 * 60000).toISOString() }) });
+  } catch (e) { throw new Error(_("連不到 {v}", { v: "Gemini" })); }
+  if (!r.ok) throw new Error(fileAsrError("Gemini", r.status));
+  const name = (await r.json().catch(() => ({}))).name;
+  if (typeof name !== "string" || !/^auth_tokens\/[A-Za-z0-9_-]{8,200}$/.test(name)) throw new Error(_("Gemini 沒有給短效金鑰"));
+  return name;
+}
+function pcmRms(buf) {
+  const a = new Int16Array(buf);
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * a[i];
+  return a.length ? Math.sqrt(sum / a.length) : 0;
+}
+function pcmBase64(buf) {
+  const u = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function geminiLive(cred, h) {
+  const ms = (samples) => Math.round(samples * 1000 / TARGET_RATE);
+  const slots = [null, null];
+  let cur = -1, turn = -1, sent = 0, turnStart = 0, quiet = 0, next = 0, opened = false, stopping = false, ended = false, failures = 0;
+  const done = new Map();          // 段號 → 文字（整理完、等前面的段落先送出）
+  const waiting = new Map();       // 段號 → 逾時計時器
+  let firstToken = cred.token;
+  const setup = () => JSON.stringify({ setup: { model: "models/" + geminiModel("live"), generationConfig: { responseModalities: ["TEXT"] },
+    inputAudioTranscription: { languageCodes: ["cmn-Hant-TW"], customVocabulary: asrTerms().slice(0, 100) },
+    realtimeInputConfig: { automaticActivityDetection: { disabled: true } } } });
+  // 依段號順序送出整理好的段落；等太久的段落當作沒有字
+  function flush() {
+    while (done.has(next)) {
+      const { text, start } = done.get(next);
+      done.delete(next); clearTimeout(waiting.get(next)); waiting.delete(next);
+      if (text.trim()) h.tokens([{ text, start }, ...($("ep").checked ? [{ text: "<end>" }] : [])], []);
+      next++;
+    }
+    if (stopping && !ended && next > turn) end(true);
+  }
+  function settle(n, text, start) {
+    if (done.has(n) || n < next) return;
+    done.set(n, { text, start });
+    flush();
+  }
+  async function connect(i) {
+    const token = firstToken || await geminiToken(needCred("gemini").key, 1);
+    firstToken = null;
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(ASR_URLS.geminiWs + "?access_token=" + encodeURIComponent(token));
+      const slot = { ws, ready: false, born: Date.now(), queue: [], closing: false };
+      // 開了卻一直沒準備好（沒有 setupComplete 也沒關）：不要讓開始錄音或重新連線永遠卡住
+      const timer = setTimeout(() => { if (!slot.ready) { slot.closing = true; try { ws.close(); } catch (e) { /* 已關 */ } reject(new Error(_("Gemini 連線逾時"))); } }, GEMINI_CONNECT_MS);
+      ws.onopen = () => ws.send(setup());
+      // 一則一則照順序處理：二進位訊息要 await 才讀得到，不排隊的話「整理完」可能比文字先處理
+      let chain = Promise.resolve();
+      ws.onmessage = (ev) => { chain = chain.then(() => handle(ev)).catch(() => {}); };
+      const handle = async (ev) => {
+        let m;
+        try { m = JSON.parse(typeof ev.data === "string" ? ev.data : await ev.data.text()); } catch (e) { return; }
+        if (m.setupComplete) {
+          clearTimeout(timer);
+          slot.ready = true; failures = 0;
+          if (ended || stopping) { slot.closing = true; try { ws.close(); } catch (e) { /* 已關 */ } }   // 建好時已經結束：不留孤兒連線
+          resolve(slot);
+          return;
+        }
+        const sc = m.serverContent;
+        if (!sc) return;
+        const q = slot.queue[0];   // 這條連線最早還沒整理完的那一段
+        if (sc.interimInputTranscription && q && q.n === turn) h.tokens([], [{ text: sc.interimInputTranscription.text || "", start: q.start }]);
+        if (sc.inputTranscription && q) q.text += sc.inputTranscription.text || "";
+        // 整理完一段、這條又沒在收音：用太久的話趁現在換新的（換的時候另一條正在收音，不會漏）
+        if ((sc.generationComplete || sc.turnComplete) && q && q.ended) { slot.queue.shift(); settle(q.n, q.text, q.start); rotate(); }
+      };
+      ws.onerror = () => {};
+      ws.onclose = (e) => {
+        if (!slot.ready) { clearTimeout(timer); reject(new Error(_("Gemini 連線失敗（{v}）", { v: String(e.reason || e.code).slice(0, 80) }))); return; }
+        if (slot.closing || ended) return;
+        h.warn(_("Gemini 有一條連線斷了，重新連線中"));
+        retire(i, slot, false);
+      };
+    });
+  }
+  // 換掉一條連線（意外斷線、某一段等太久沒結果）：上面還沒整理完的段落只留已收到的字；正在收音的話，下一包音訊改用另一條
+  function retire(i, slot, close) {
+    if (slots[i] !== slot) return;
+    slots[i] = null;
+    if (cur === i) cur = -1;
+    for (const q of slot.queue) { clearTimeout(waiting.get(q.n)); waiting.delete(q.n); settle(q.n, q.text, q.start); }
+    slot.queue = [];
+    if (close) { slot.closing = true; try { slot.ws.close(); } catch (e) { /* 已關 */ } }
+    flush();
+    reopen(i);
+  }
+  async function reopen(i) {
+    if (stopping || ended) return;
+    try {
+      const slot = await connect(i);
+      if (ended || stopping) return;   // connect 已經在建好時關掉
+      slots[i] = slot;
+    }
+    catch (e) {
+      if (stopping || ended) return;   // 已經在收尾：不必再連、也不報錯
+      if (++failures >= 3) { h.error(e.message); return; }
+      setTimeout(() => reopen(i), 2000);
+    }
+  }
+  // 開始一段：用另一條準備好的連線（兩條都沒好就先沿用這一條）
+  function startTurn(i) {
+    cur = i; turn++; turnStart = sent; quiet = 0;
+    const q = { n: turn, start: ms(sent), text: "", ended: false };
+    slots[i].queue.push(q);
+    slots[i].ws.send(JSON.stringify({ realtimeInput: { activityStart: {} } }));
+  }
+  function endTurn() {
+    if (cur < 0 || !slots[cur]) return;
+    const q = slots[cur].queue.at(-1);
+    if (q && !q.ended) {
+      q.ended = true;
+      slots[cur].ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
+      const slot = slots[cur];
+      // 等太久：這條連線可能卡住了，整條換掉，不然它之後的回覆會對錯段落
+      waiting.set(q.n, setTimeout(() => { if (slot.queue.includes(q)) { h.warn(_("Gemini 有一段太久沒有結果，換一條連線")); retire(slots.indexOf(slot), slot, true); } }, GEMINI_FINAL_WAIT_MS));
+    }
+  }
+  // 閒著又用太久的連線換新的（10 分鐘上限）
+  function rotate() {
+    for (let i = 0; i < 2; i++) {
+      const s = slots[i];
+      if (s && i !== cur && !s.queue.length && Date.now() - s.born > GEMINI_ROTATE_MS) {
+        s.closing = true; slots[i] = null;
+        try { s.ws.close(); } catch (e) { /* 已關 */ }
+        reopen(i);
+      }
+    }
+  }
+  function end(ok) {
+    if (ended) return;
+    ended = true;
+    for (const t of waiting.values()) clearTimeout(t);
+    for (const s of slots) if (s) { s.closing = true; try { s.ws.close(); } catch (e) { /* 已關 */ } }
+    if (ok) h.finished();
+    h.closed(ok);
+  }
+  Promise.allSettled([connect(0), connect(1)]).then(([a, b]) => {
+    const ok = [a, b].map((r) => (r.status === "fulfilled" ? r.value : null));
+    if (ended || stopping || !ok[0] && !ok[1]) {
+      for (const s of ok) if (s) { s.closing = true; try { s.ws.close(); } catch (e) { /* 已關 */ } }
+      if (!ended && !stopping) h.error(a.reason?.message || b.reason?.message || _("Gemini 連線失敗（{v}）", { v: "?" }));
+      return;
+    }
+    slots[0] = ok[0]; slots[1] = ok[1];
+    for (const i of [0, 1]) if (!ok[i]) reopen(i);
+    opened = true;
+    startTurn(ok[0] ? 0 : 1);
+    h.open();
+  });
+  return {
+    send(buf) {
+      if (!opened || stopping) return;
+      const n = buf.byteLength / 2;
+      if (cur < 0 || !slots[cur]) {
+        // 正在收音的連線斷了：改用另一條；兩條都在重新連線時這包來不及送，但時間照算，之後的段落才對得上錄音
+        const j = slots.findIndex((x) => x?.ready);
+        if (j < 0) { sent += n; return; }
+        startTurn(j);
+      }
+      slots[cur].ws.send(JSON.stringify({ realtimeInput: { audio: { data: pcmBase64(buf), mimeType: `audio/pcm;rate=${TARGET_RATE}` } } }));
+      sent += n;
+      quiet = pcmRms(buf) < GEMINI_QUIET_RMS ? quiet + n : 0;
+      const len = ms(sent - turnStart), other = 1 - cur;
+      if ((len >= GEMINI_TURN_MIN_MS && ms(quiet) >= GEMINI_QUIET_MS) || len >= GEMINI_TURN_MAX_MS) {
+        // 另一條還沒準備好（重新連線中）就延長這一段，最多到 30 秒
+        if (slots[other]?.ready) { endTurn(); startTurn(other); }
+        else if (len >= 30000) { endTurn(); startTurn(cur); }
+      }
+    },
+    // 結束：最後一段送出後，等每一段都整理完（每段最多等 GEMINI_FINAL_WAIT_MS）才收尾
+    finish() {
+      if (stopping) return;
+      stopping = true;
+      if (!opened) { end(false); return; }
+      endTurn();
+      flush();
+    },
+    close() { stopping = true; ended = true; for (const t of waiting.values()) clearTimeout(t); for (const s of slots) if (s) { s.closing = true; try { s.ws.close(); } catch (e) { /* 已關 */ } } },
+  };
+}
+
+// Groq、OpenAI 都是 OpenAI 相容的 /audio/transcriptions：verbose_json 每句一筆，有起訖時間、有標點；不分講者
+async function whisperFile(name, base, model, c, blob, ctx) {
+  ctx.stage("upload_stt");
+  const fd = new FormData();
+  fd.append("file", blob, "meeting.m4a");
+  fd.append("model", model);
+  fd.append("response_format", "verbose_json");
+  fd.append("language", "zh");
+  fd.append("temperature", "0");
+  // 提示最多 224 個 token：專有名詞放不下的就截掉
+  fd.append("prompt", (WHISPER_PROMPT + asrTerms().join("、")).slice(0, 150));   // 不翻：給辨識模型的提示
+  const r = await fileFetch(name, `${base}/audio/transcriptions`, { method: "POST", signal: ctx.signal, headers: { Authorization: "Bearer " + c.key }, body: fd });
+  ctx.stage("transcribing");
+  const res = await r.json().catch(() => null);
+  if (!res || !Array.isArray(res.segments)) throw new Error(_("{v} 回應看不懂", { v: name }));
+  return res.segments.filter((s) => typeof s.text === "string" && s.text.trim())
+    .map((s) => ({ text: s.text.trim(), start: secMs(s.start), end: secMs(s.end) }));
+}
+// 一段一段轉完、時間加回起點，接成跟 Soniox 一樣的 tokens 交回主機。英文字之間補空格（Gemini 每個字一筆、Whisper 每句一筆）
+function fileTokens(parts) {
+  const out = [];
+  let prev = "";
+  for (const { offset, items, part, multi } of parts) {
+    for (const t of items) {
+      let text = t.text;
+      if (/[A-Za-z0-9.,!?;:)]$/.test(prev) && /^[A-Za-z0-9(]/.test(text)) text = " " + text;
+      prev = text;
+      // 分段轉的講者編號每段各自從 1 開始，不能當成同一個人：多段時標成「第幾段-幾號」
+      const speaker = t.speaker == null ? undefined : multi ? `${part}-${t.speaker}` : String(t.speaker);
+      out.push({ text, start_ms: t.start == null ? undefined : t.start + offset, end_ms: t.end == null ? undefined : t.end + offset, speaker });
+    }
+  }
+  return out;
+}
 
 // 開一條轉錄連線；first＝這一段錄音的第一條（連上才開麥克風），base＝換服務時這條從錄音第幾毫秒開始
 function asrOpen(id, cred, first, base = 0) {
@@ -2054,7 +2453,7 @@ function asrOpen(id, cred, first, base = 0) {
       } else {
         const q = asrPending || [];
         asrPending = null;
-        for (const b of q) asr?.send(b);
+        for (const b of q) asrSend(b);
         if ($("status").className !== "err") setStatus("");
       }
       updateAsrSwap();
@@ -2084,8 +2483,14 @@ function asrOpen(id, cred, first, base = 0) {
   };
   asr = ASR[id].open(cred, h);
 }
+// 送給轉錄服務，順便記這家用了多長（#238：中途換服務時每家各算各的）
+function asrSend(buf) {
+  if (!asr) return;
+  asr.send(buf);
+  spendAdd(engineNow, liveMode(engineNow), buf.byteLength / 2 / TARGET_RATE * 1000);
+}
 function asrFeed(buf) {
-  if (!asrPending) { asr?.send(buf); return; }
+  if (!asrPending) { asrSend(buf); return; }
   if (asrPending.length < 3000) asrPending.push(buf);   // 換服務途中先收著（約 5 分鐘內），連上後補送
 }
 // 另一家可用的服務：client 模式、有金鑰、這次錄音還沒失敗過
@@ -2152,12 +2557,13 @@ function renderVault() {
   if (vault.broken) setVaultNote(_("這個瀏覽器不能保存金鑰（可能是無痕模式），請換一般視窗"), true);
   const list = $("vaultList");
   list.replaceChildren();
-  for (const id of CLOUD) {
+  for (const id of Object.keys(ASR)) {
     const li = document.createElement("li"), c = vault.secrets?.[id];
     const name = Object.assign(document.createElement("span"), { className: "vn", textContent: ASR[id].label });
     const st = Object.assign(document.createElement("span"), { className: "vk" });
     st.textContent = c ? _("已設定 …{v}{v2}", { v: String(c.key).slice(-4), v2: c.region ? _("（{region}）", { region: c.region }) : "" }) : _("未設定");
     li.append(name, st);
+    li.append(Object.assign(document.createElement("small"), { className: "vp", textContent: priceText(id) }));   // 價格（#238）
     const btn = (label, act) => Object.assign(document.createElement("button"), { type: "button", className: "btn ghost", textContent: label, onclick: act });
     li.append(btn(c ? _("更換") : _("設定"), () => vaultEditStart(id)));
     if (c) {
@@ -2166,12 +2572,54 @@ function renderVault() {
         try { await ASR[id].test(vaultCred(id)); setVaultNote(_("{v} 金鑰有效", { v: ASR[id].label })); } catch (e) { setVaultNote(e.message, true); }
       }));
       li.append(btn(_("刪除"), async () => { await vaultDel(id); setVaultNote(_("已刪除 {v} 金鑰", { v: ASR[id].label })); renderVault(); }));
+      if (id === "gemini") li.append(geminiModelRow());
     }
     list.append(li);
   }
   $("vaultEdit").hidden = !vaultEditing;
   updateEngineNote();
   updateAsrSwap();
+}
+// Gemini 模型（#236）：跟 ZeroType 一樣可以選。清單用這台的金鑰向 Google 查一次，只列名稱含 transcribe 的模型
+// （即時要支援 bidiGenerateContent、匯入要支援 generateContent）；其他 live 模型是對話用的，不適合拿來轉錄
+let geminiModels = null, geminiModelsLoading = false;
+async function loadGeminiModels() {
+  const c = vaultCred("gemini");
+  if (!c || geminiModelsLoading) return;
+  geminiModelsLoading = true;
+  try {
+    const r = await fileFetch("Gemini", `${ASR_URLS.gemini}/v1beta/models?pageSize=200`, { headers: { "x-goog-api-key": c.key } });
+    const list = (await r.json().catch(() => ({}))).models || [];
+    const pick = (method) => list.filter((m) => /transcribe/.test(m.name || "") && (m.supportedGenerationMethods || []).includes(method))
+      .map((m) => String(m.name).replace(/^models\//, "")).filter((n) => GEMINI_MODEL_RE.test(n));
+    geminiModels = { live: pick("bidiGenerateContent"), file: pick("generateContent") };
+  } catch (e) {
+    geminiModels = { live: [], file: [], error: e.message };
+  } finally {
+    geminiModelsLoading = false;
+  }
+  renderVault();
+}
+function geminiModelRow() {
+  const box = Object.assign(document.createElement("div"), { className: "gm-models" });
+  for (const [kind, label] of [["live", _("即時轉錄模型")], ["file", _("匯入檔案模型")]]) {
+    const sel = Object.assign(document.createElement("select"), { className: "sel" });
+    const now = geminiModel(kind);
+    for (const n of new Set([now, ...(geminiModels?.[kind] || [])])) sel.append(new Option(n, n, false, n === now));
+    sel.disabled = recording;   // 錄音或匯入中不換
+    sel.onchange = () => {
+      if (!GEMINI_MODEL_RE.test(sel.value)) return;
+      store.set("ms.gemini." + kind, sel.value);
+      setVaultNote(_("Gemini 的{what}改用 {m}", { what: label, m: sel.value }));
+      updateEngineNote();
+    };
+    const lab = document.createElement("label");
+    lab.append(label, sel);
+    box.append(lab);
+  }
+  if (geminiModels?.error) box.append(Object.assign(document.createElement("small"), { className: "err", textContent: _("讀不到模型清單：") + geminiModels.error }));
+  else if (!geminiModels) loadGeminiModels();
+  return box;
 }
 function vaultEditStart(id) {
   vaultEditing = id;
@@ -2190,6 +2638,7 @@ $("vaultSave").onclick = async () => {
   if (key.length < 8 || /\s/.test(key)) { setVaultNote(_("金鑰看起來不完整"), true); return; }
   if (!$("vaultRegion").hidden && !/^[a-z0-9]{2,40}$/.test(region)) { setVaultNote(_("請填 Azure 資源的區域，例：eastasia"), true); return; }
   await vaultPut(id, $("vaultRegion").hidden ? { key } : { key, region });
+  if (id === "gemini") geminiModels = null;   // 換了金鑰：模型清單重新查
   $("vaultKey").value = "";
   vaultEditing = null;
   setVaultNote(_("已加密保存 {v} 金鑰；可以按「測試」確認", { v: ASR[id].label }));
@@ -2263,14 +2712,29 @@ let localAcceptedMs = 0, localSeq = 0;   // 伺服器已收下的本機辨識音
 let engineNow = "soniox", localEvt = null, localMs = 0, localQueue = Promise.resolve(), localBuf = [], localLen = 0, localFailed = false;
 const LOCAL_POST_BYTES = TARGET_RATE * 2;   // 約 1 秒送一次
 
+// 一家的價格摘要（#238）：各種用法每小時約多少，加上查核日期；價格都來自 web/shared/asr-prices.js
+function priceText(engine) {
+  const ps = ["live", "live_diarization", "file"].map((m) => [m, priceOf(engine, m)]).filter(([, x]) => x && typeof x.usd_per_hour === "number");
+  if (!ps.length) return _("沒有價格資料");
+  return _("{list}（{d} 查核）", { list: ps.map(([m, x]) => _("{mode}每小時約 US${v}", { mode: MODE_LABEL[m], v: x.usd_per_hour })).join(_("、")), d: ps[0][1].checked });
+}
+// Groq、OpenAI（#231）：只能匯入檔案，各家的特性寫清楚
+function fileEngineNote(v, mine) {
+  const what = v === "groq" ? _("Groq Whisper：速度快，不分講者") : _("OpenAI Whisper：不分講者");
+  return _("只能匯入檔案（現場錄音請改選 Soniox、Azure 或 Gemini）。音檔由這個瀏覽器每 25 分鐘一段送出。{what}。{price}{mine}", { what, price: priceText(v), mine });
+}
 function updateEngineNote() {
-  const v = $("engine").value, local = !CLOUD.has(v);
+  const v = $("engine").value, local = !CLOUD.has(v) && !FILE_ASR.has(v);
   const mine = keyMode === "client" ? (vault.rec?.entries?.[v] ? _("，金鑰在這台裝置") : _("；還沒設定金鑰，請在下面設定")) : "";
-  $("engineNote").textContent = local
-    ? _("語音只在{host}上辨識，不連 Soniox；勾「AI 整理」時，辨識出的文字仍會送 Claude", { host: hostName })
-    : v === "azure" ? _("語音即時送 Azure 語音服務轉錄（zh-TW）{mine}", { mine }) : _("語音即時送 Soniox 轉錄（Soniox 不保存音檔）{mine}", { mine });
+  $("engineNote").textContent = FILE_ONLY.has(v) ? fileEngineNote(v, mine)
+    : v === "gemini" ? _("語音即時送 Gemini（{model}）轉錄，約每句停頓後出字，不分講者；匯入檔案用 {file}，會分講者。{price}{mine}", { model: geminiModel("live"), file: geminiModel("file"), price: priceText("gemini"), mine })
+    : local
+    ? _("語音只在{host}上辨識，不連 Soniox，不另計費；勾「AI 整理」時，辨識出的文字仍會送 Claude", { host: hostName })
+    : v === "azure" ? _("語音即時送 Azure 語音服務轉錄（zh-TW）。{price}{mine}", { price: priceText("azure"), mine })
+    : _("語音即時送 Soniox 轉錄（Soniox 不保存音檔）。{price}{mine}", { price: priceText("soniox"), mine });
   $("ep").disabled = local;
   $("azDiarBox").hidden = v !== "azure";
+  $("azDiarNote").textContent = _("分辨不同講者；{price}", { price: priceText("azure") });   // 價格來自價格表（#238）
 }
 
 // 連不到主機（#178）：網頁在 Pages 上打得開，但主機 API 只在 tailnet 上；手機沒開 Tailscale 時每個請求都是網路錯誤
@@ -2304,6 +2768,8 @@ async function loadEngines() {
     o.disabled = !e.ok;
     sel.append(o);
   }
+  // 本機 Whisper 已退役（#245，recording-transcriber#228）：之前記住 Whisper 的換成本機 Cohere
+  if (store.get("ms.engine", "") === "whisper") store.set("ms.engine", "cohere");
   const last = store.get("ms.engine", "soniox");
   if (list.some((e) => e.id === last && e.ok)) sel.value = last;
   updateEngineNote();
@@ -2428,9 +2894,9 @@ function onLocalEvent(e) {
   let ev;
   try { ev = JSON.parse(e.data); } catch (err) { return; }
   if (ev.type === "tokens") {
-    // Whisper 每 5 秒切一段，段落不等於句子：只在句尾標點或停頓換句，片段之間補標點接起來
+    // 本機辨識每 5～10 秒切一段，段落不等於句子：只在句尾標點或停頓換句，片段之間補標點接起來
     ev.tokens.forEach((t, i) => {
-      // Whisper 常在中文後面用半形標點，換成全形
+      // 辨識模型常在中文後面用半形標點，換成全形
       const fixed = t.text.replace(/([\u3400-\u9fff]),/g, "$1，").replace(/([\u3400-\u9fff])\?/g, "$1？").replace(/([\u3400-\u9fff])!/g, "$1！");   // 不翻：標點處理
       const cjk = /[\u3400-\u9fff]$/.test(fixed), last = ev.pause && i === ev.tokens.length - 1;
       const text = /[。！？!?，,.、；;：:]$/.test(fixed) ? fixed : fixed + (cjk ? (last ? "。" : "，") : " ");   // 不翻：標點處理
@@ -3580,7 +4046,6 @@ fetch(api("/api/modules")).then((r) => r.json()).then((j) => {
 }).catch(() => {}).finally(() => { modLoaded = true; renderModules(); });
 
 // ---- 匯入錄好的檔案（#90）：上傳到 主機，用選好的引擎轉錄；轉出來的字跟現場錄音走同一條路 ----
-const SONIOX_ASYNC_USD_PER_HOUR = 0.10;   // stt-async-v5，soniox.com/pricing（2026-10-22）
 const IMPORT_STAGES = { upload: _("上傳檔案"), convert: _("轉成音檔"), upload_stt: _("送到 Soniox"), queued: _("Soniox 排隊中"), transcribing: _("Soniox 轉錄中"), asr: _("本機辨識中"),
   client_asr: _("準備轉錄"), fetch_audio: _("從主機取回轉好的音檔"), send_result: _("把逐字稿送回主機") };
 const IMPORT_NO_PCT = new Set(["queued", "transcribing", "client_asr", "fetch_audio", "send_result"]);
@@ -3593,7 +4058,10 @@ function importProgress() {
     : im.stage === "upload_stt" ? (im.sttSize ? im.sttSent / im.sttSize : null)
     : im.total && !IMPORT_NO_PCT.has(im.stage) ? Math.min(1, im.done / im.total) : null;
   const waited = im.elapsed ? _("，已等 {v} 分 {v2} 秒", { v: Math.floor(im.elapsed / 60), v2: im.elapsed % 60 }) : "";
-  const label = IMPORT_STAGES[im.stage] || _("處理中");
+  // Gemini、Groq、OpenAI（#231）：分段轉，顯示做到第幾段
+  const fileStage = FILE_ASR.has(im.engine) && im.parts ? { fetch_audio: _("從主機取回音檔"), upload_stt: _("送到 {v}", { v: ASR[im.engine].label }),
+    transcribing: _("{v} 轉錄中", { v: ASR[im.engine].label }) }[im.stage] : null;
+  const label = fileStage ? _("{label}（第 {n}／{m} 段）", { label: fileStage, n: im.part, m: im.parts }) : IMPORT_STAGES[im.stage] || _("處理中");
   // client 模式是這個瀏覽器在送 Soniox：手機鎖螢幕或切走太久，主機會當成頁面關了
   const keep = im.client ? _("轉錄由這個瀏覽器處理，請讓這頁保持開著（手機不要鎖螢幕或切到別的 App）。") : _("可以先切到別的分頁，這頁保持開著就好。");
   return { pct, text: _("匯入「{name}」：{label}{v}{waited}。{keep}", { name: im.name, label, v: pct != null ? ` ${Math.floor(pct * 100)}%` : "", waited, keep }) };
@@ -3635,9 +4103,10 @@ async function startImport(file) {
   importTitle(file, _("匯入的錄音"));
   engineNow = $("engine").value;
   if (engineNow === "azure") { setStatus(_("匯入檔案還不能用 Azure，請改選其他辨識引擎"), true); return; }
-  if (engineNow === "soniox" && keyMode === "client") {
-    // 金鑰在這台裝置（#114）：轉錄由瀏覽器送 Soniox，先確認保管箱解鎖、有 Soniox 金鑰
-    try { needCred("soniox"); } catch (e) { setStatus(e.message, true); if (e.vault) $("vaultBox").scrollIntoView({ block: "center" }); return; }
+  if (FILE_ASR.has(engineNow) && keyMode !== "client") { setStatus(_("這台主機的模式不能用 {v}，請改選其他辨識引擎", { v: ASR[engineNow].label }), true); return; }
+  if ((engineNow === "soniox" || FILE_ASR.has(engineNow)) && keyMode === "client") {
+    // 金鑰在這台裝置（#114、#231）：轉錄由瀏覽器自己送出，先確認保管箱解鎖、有這家的金鑰
+    try { needCred(engineNow); } catch (e) { setStatus(e.message, true); if (e.vault) $("vaultBox").scrollIntoView({ block: "center" }); return; }
   }
   draftId = null;
   $("btn").disabled = true;
@@ -3656,7 +4125,7 @@ async function startImport(file) {
     setStatus(tooBig ? _("檔案太大（上限 {v} GB）", { v: Math.round(j.max_bytes / 1073741824) }) : _("沒辦法匯入：") + (j.error || r.status), true);
     return;
   }
-  importing = { name: file.name, size: file.size, sent: 0, stage: "upload", done: 0, total: 0, elapsed: 0, lastEvt: Date.now() };
+  importing = { name: file.name, size: file.size, sent: 0, stage: "upload", done: 0, total: 0, elapsed: 0, lastEvt: Date.now(), engine: engineNow };
   if (localEvt) localEvt.close();
   localEvt = new EventSource(api(`/api/local/events?meeting=${mid}`));
   localEvt.onmessage = onLocalEvent;
@@ -3778,7 +4247,56 @@ function sonioxUpload(key, blob, im, signal) {
     xhr.send(fd);
   });
 }
+// Gemini、Groq、OpenAI（#231）：跟 Soniox 一樣由這個瀏覽器送出，但一次只能轉一段，所以向主機一段一段拿音檔
+async function fileTranscribe(im, mid) {
+  im.client = true;
+  const ac = im.ac = new AbortController(), signal = ac.signal, prov = ASR[im.engine];
+  const cleanups = [];
+  const mine = () => importing === im && mid === meetingId && !im.cancelled;
+  const report = () => { if (mine()) postJson("/api/import/progress", { meeting: mid, stage: im.stage }).catch(() => {}); };
+  const stage = (s) => { if (!mine()) return; const changed = im.stage !== s; im.stage = s; im.lastEvt = Date.now(); if (changed) report(); };
+  const ping = setInterval(report, CLIENT_PING_MS);
+  try {
+    const c = needCred(im.engine), total = im.total, used = { audio_in: 0, text_out: 0, parts: 0 };
+    if (!(total > 0)) throw new Error(_("不知道音檔多長，沒辦法分段"));
+    // 最後剩不到 1 分鐘就併進前一段（最長約 26 分鐘，仍在 Gemini 的 30 分鐘內）：太短的段落 Groq／OpenAI 不收（少於 0.01 秒回 400）
+    let n = Math.ceil(total / FILE_PART_MS);
+    if (n > 1 && total - (n - 1) * FILE_PART_MS < FILE_TAIL_MS) n--;
+    const parts = [];
+    im.parts = n;
+    for (let i = 0; i < n; i++) {
+      im.part = i + 1;
+      const offset = i * FILE_PART_MS;
+      // 最後一段切到檔尾（多給 1 秒）；主機一段至少收 1 分鐘，所以不會小於一般段落
+      const dur = i === n - 1 ? Math.max(FILE_PART_MS, total - offset + 1000) : FILE_PART_MS;
+      stage("fetch_audio");
+      const r = await fetch(api(`/api/import/audio?meeting=${mid}&start_ms=${offset}&dur_ms=${dur}`), { signal });
+      if (!r.ok) throw new Error(_("從主機取回音檔失敗：") + ((await r.json().catch(() => ({}))).error || r.status));
+      const blob = await r.blob();
+      // 網路晃一下（連不上、對方太忙）：同一段最多重試 2 次
+      let items;
+      for (let tries = 0; ; tries++) {
+        try { items = await prov.file(c, blob, { signal, stage, cleanup: (fn) => cleanups.push(fn), usage: (t) => { used.audio_in += t.audio_in; used.text_out += t.text_out; used.parts++; } }); break; }
+        catch (e) { if (!e.transient || tries >= 2) throw e; await waitMs(5000 * (tries + 1), signal); }
+      }
+      parts.push({ offset, items, part: i + 1, multi: n > 1 });
+      im.done = Math.min(total, offset + FILE_PART_MS);
+    }
+    stage("send_result");
+    // 每一段都有回傳用量才照 token 算（缺一段的話照長度估，不要少算）
+    importUsage = used.parts === parts.length ? { audio_in: used.audio_in, text_out: used.text_out } : null;
+    const s = await postJson("/api/import/transcript", { meeting: mid, tokens: fileTokens(parts) });
+    if (!s.ok) throw new Error(_("轉好了，但送回主機失敗：") + ((await s.json().catch(() => ({}))).error || s.status));
+  } catch (e) {
+    if (e.name !== "AbortError" && mine()) { setStatus(_("匯入失敗：") + e.message, true); stop(); }
+  } finally {
+    clearInterval(ping);
+    for (const fn of cleanups) await fn();
+  }
+}
+
 async function clientTranscribe(im, mid) {
+  if (FILE_ASR.has(im.engine)) return fileTranscribe(im, mid);
   im.client = true;
   const ac = im.ac = new AbortController(), signal = ac.signal;
   let key = null, fileId = null, tid = null;
@@ -3853,6 +4371,11 @@ addEventListener("drop", (e) => {
 
 // ---- 連線控制 ----
 async function start(cont = false) {
+  if (FILE_ONLY.has($("engine").value)) {
+    // 在要求分享畫面、開麥克風之前就擋下（#231）
+    setStatus(_("{v} 只能匯入檔案；現場錄音請改選 Soniox、Azure 或 Gemini", { v: ASR[$("engine").value].label }), true);
+    return;
+  }
   endMicTest();
   stopRequested = false; durationMs = 0;
   $("btn").disabled = true;
@@ -4965,6 +5488,7 @@ function beginMeeting() {
     resetAi();
     draftId = meetingId; part = 1; tOffset = 0; totalMs = 0; lastLive = null; meetingStartedAt = Date.now();
     draftSent = 0; draftAudio = {}; draftFailed = false; audioFailed = false; meetingImported = false;
+    asrSpend = new Map(); importUsage = null;
   }
   audioSent = 0;
   $("empty")?.remove();
@@ -4973,7 +5497,7 @@ function beginMeeting() {
 
 function draftMeta(state) {
   return { title: meetingTitle, place: meetingPlace, engine: engineNow, state, context: meetingContext, ai_lang: meetingAiLang,
-    started_at: Math.round(meetingStartedAt || Date.now()), duration_ms: Math.round(state === "done" ? totalMs : tOffset) };
+    started_at: Math.round(meetingStartedAt || Date.now()), duration_ms: Math.round(state === "done" ? totalMs : tOffset), ...spendMeta() };
 }
 
 async function putDraftMeta(state) {
@@ -5168,6 +5692,11 @@ async function openDraft(id, btn) {
   setMeetingContext(typeof meta.context === "string" ? meta.context : "");
   meetingAiLang = meta.ai_lang === "en" ? "en" : "zh";   // 舊暫存沒記：當時只有中文
   engineNow = typeof meta.engine === "string" ? meta.engine : "";   // 舊暫存沒記引擎：不猜，費用就不列
+  // 各家用量（#238）：暫存有記就照記的；舊暫存沒有，就用這場的引擎乘總長度先記一筆，之後接續錄的再往上加
+  asrSpend = new Map(Object.entries(meta.asr_spend || {}).filter(([k, v]) => /^[a-z]+:[a-z_]+$/.test(k) && Number.isFinite(v) && v >= 0));
+  // 只能匯入的服務（Groq、OpenAI）一定是匯入；其他的舊暫存不知道是不是匯入，照即時估
+  if (!asrSpend.size && ASR[engineNow] && meta.duration_ms) asrSpend.set(`${engineNow}:${FILE_ONLY.has(engineNow) ? "file" : "live"}`, meta.duration_ms);
+  importUsage = meta.asr_tokens && Number.isFinite(meta.asr_tokens.audio_in) && Number.isFinite(meta.asr_tokens.text_out) ? meta.asr_tokens : null;
   totalMs = meta.duration_ms || (finals.length ? (finals[finals.length - 1].start || 0) : 0); tOffset = totalMs; durationMs = 0; startedAt = 0; meetingStartedAt = meta.started_at || 0;
   savedOk = false; continuing = false;
   // 伺服器還在整理這場（#126）：還沒有結果的段落維持「整理中…」，等事件補上；沒有在整理就標成沒有結果，可以補跑

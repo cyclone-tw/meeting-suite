@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { NOTE_TTL_MS, loadPrivateVocabulary, loadSharedVocabulary, ownerHome } from "./vocabulary.mjs";
-import { wikiBin, wikiNotePath } from "./wiki-cli.mjs";
+import { wikiConfig, wikiNotePath } from "./wiki.mjs";
 
 // ASR habits. config/asr-profile.json in the repo holds the generic defaults;
 // the user's own values (vocabulary, servers, folders) live outside git in
@@ -21,9 +21,7 @@ export const ASR_PROFILE_PATH = path.join(TOOL_ROOT, "config", "asr-profile.json
 
 const FALLBACK_PROFILE = Object.freeze({
   profile_version: 0,
-  mlx_model: "mlx-community/whisper-large-v3-mlx",
   language: "auto",
-  condition_on_previous_text: false,
   opencc: { enabled: true, from: "cn", to: "twp" },
   vocabulary: {},
 });
@@ -100,13 +98,11 @@ export function icloudInboxName(profile = loadAsrProfile().profile) {
   return name.replace(/^\/+|\/+$/g, "");
 }
 
-// wiki 工具（CLI）的指令名稱，例如 "my-wiki"：Ask AI 查 wiki（#192、#194）與詞彙筆記（#197）都用它。工具要有
-// `search -n <n> -- <關鍵字>`（輸出 JSON）與 `get --content -- <路徑>` 兩個唯讀指令；vocab-harvest 寫回還要
-// `get`（JSON 收據）與 `put`（見 lib/wiki-cli.mjs）。沒填或格式不對就沒有這些功能。
-// 只收字母、數字、點、底線、連字號：它會拼成固定資料夾底下的檔名，不能帶路徑
-export function wikiCli(profile = loadAsrProfile().profile) {
-  const name = typeof profile.wiki_cli === "string" ? profile.wiki_cli.trim() : "";
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ? name : "";
+// 使用者的 wiki（#212）：個人設定 wiki_mcp_url（wiki MCP 的網址），認證用 ~/.codex/bin/wiki-mcp-headers.sh。
+// Ask AI 查 wiki（#192、#194）、詞彙筆記（#197）與 vocab-harvest 寫回都用它（見 lib/wiki.mjs）。
+// 回傳 null（沒設定）、{ problem }（設定了但不能用，例如還填著已退役的 wiki_cli）或 { url, helper }
+export function wikiSettings(profile = loadAsrProfile().profile, env = process.env) {
+  return wikiConfig(profile, env, { home: ownerHome() });
 }
 
 export function icloudInboxDir(sub, { profile, home = os.homedir() } = {}) {
@@ -122,6 +118,18 @@ export function remoteToolDirShell(env = process.env, { home = os.homedir(), roo
   if (env.CYCLONE_TRANSCRIBE_REMOTE_TOOL_DIR) return q(env.CYCLONE_TRANSCRIBE_REMOTE_TOOL_DIR);
   const rel = path.relative(home, root);
   return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? `"$HOME"/${q(rel)}` : q(root);
+}
+
+// 字幕工作室的埠號：環境變數 CYCLONE_STUDIO_PORT 優先，其次個人設定 studio_port（每台自己設），預設 8766。
+// 例如另一台 Mac 設 8768：從這台用 SSH 通道（ssh -L 8768:127.0.0.1:8768 <那台主機>）看那台的工作室時，
+// 不會和自己的 8766 撞埠。設定值不是 1024～65535 的整數、或設定檔讀不了，就用預設。
+export const DEFAULT_STUDIO_PORT = 8766;
+export function studioPort(env = process.env, profile) {
+  if (env.CYCLONE_STUDIO_PORT) return Number(env.CYCLONE_STUDIO_PORT);
+  let p = profile;
+  if (p === undefined) { try { p = loadAsrProfile().profile; } catch { p = {}; } }
+  const n = p?.studio_port;
+  return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : DEFAULT_STUDIO_PORT;
 }
 
 // The other Mac that runs remote jobs, as an SSH host or alias.
@@ -188,8 +196,8 @@ export function shouldApplyOpencc(language, sampleText = "") {
 }
 
 // 詞彙筆記（#197）：共用詞彙表與人名詞彙各是使用者 wiki 裡的一篇筆記，格式見 lib/vocabulary.mjs。
-// 個人設定填 shared_vocabulary.wiki_path／private_vocabulary.wiki_path（筆記在 wiki 裡的路徑）和 wiki_cli。
-// 回傳 null（沒設定這一篇）、{ problem }（設定了但不能用，要說出來）或 { note, bin }
+// 個人設定填 shared_vocabulary.wiki_path／private_vocabulary.wiki_path（筆記在 wiki 裡的路徑）和 wiki_mcp_url。
+// 回傳 null（沒設定這一篇）、{ problem }（設定了但不能用，要說出來）或 { note, wiki }
 export function vocabularySource(section, profile = loadAsrProfile().profile, env = process.env) {
   const cfg = isPlainObject(profile?.[section]) ? profile[section] : null;
   if (!cfg) return null;
@@ -199,9 +207,10 @@ export function vocabularySource(section, profile = loadAsrProfile().profile, en
   }
   const note = wikiNotePath(cfg.wiki_path);
   if (!note) return { problem: `個人設定的 ${section}.wiki_path 格式不對` };
-  const name = wikiCli(profile);
-  if (!name) return { problem: "個人設定沒有填 wiki_cli" };
-  return { note, bin: wikiBin(name, env, { home: ownerHome() }) };
+  const wiki = wikiSettings(profile, env);
+  if (!wiki) return { problem: "個人設定沒有填 wiki_mcp_url" };
+  if (wiki.problem) return { problem: wiki.problem };
+  return { note, wiki };
 }
 
 // 同一個程序裡（工作室會開好幾天）不必每次都讀：讀到的用到快取到期，沒讀到的一分鐘後再試。

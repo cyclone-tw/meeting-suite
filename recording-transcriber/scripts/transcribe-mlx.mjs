@@ -1,12 +1,15 @@
+// 本機轉錄（transcript-cli 的 cohere／local 引擎）：mlx-audio 的 Cohere Transcribe（#225，lib/cohere-local.mjs）。
+// 先用 ffmpeg 轉成 16 kHz WAV，約 35 秒一段的結果切成一句一段（sentencesFromCohere），再簡轉繁、
+// 寫 transcript.json／md／srt／vtt 與 manifest。不吃 --model，不吃專有名詞。
+// 本機 MLX Whisper 已退役（#228）：比較後 Cohere 快 6–12 倍、記憶體約一半，準確度相當或較好，本機只留這一個。
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { postprocessSegments } from "./postprocess-text.mjs";
 import { writeManifest } from "../lib/manifest.mjs";
-import { loadAsrProfile, resolveLanguage, runtimeIdentity } from "../lib/asr-profile.mjs";
-import {
-  DEFAULT_MLX_MODEL,
-} from "../lib/local-tools.mjs";
+import { resolveLanguage, runtimeIdentity } from "../lib/asr-profile.mjs";
+import { resolveFfmpegCommand } from "../lib/local-tools.mjs";
+import { COHERE_LANGS, cohereModel, cohereVenv, sentencesFromCohere, transcribeCohere } from "../lib/cohere-local.mjs";
 import { loadPackageForLocalTool } from "../lib/package-security.mjs";
 import { makeRunTempDir } from "../lib/run-temp.mjs";
 
@@ -26,15 +29,8 @@ try {
 const packagePath = loadedPackage.root;
 const manifest = loadedPackage.manifest;
 
-const asrProfile = loadAsrProfile().profile;
-const requestedModel = process.env.TRANSCRIBE_MLX_MODEL || asrProfile.mlx_model || DEFAULT_MLX_MODEL;
-const modelPath = requestedModel;
-if (!modelPath) {
-  console.error("Trusted local MLX Whisper model cache is unavailable.");
-  process.exit(2);
-}
-const modelLabel = requestedModel;
-// "" means auto-detect: mlx_whisper gets no --language and reports what it heard.
+const modelLabel = cohereModel();
+// "" means auto-detect: Cohere runs with language "auto".
 let requestedLanguage;
 try {
   requestedLanguage = resolveLanguage();
@@ -42,18 +38,18 @@ try {
   console.error(String(error?.message || error));
   process.exit(2);
 }
-const conditionOnPreviousText = parseBooleanEnv(
-  process.env.TRANSCRIBE_MLX_CONDITION_ON_PREVIOUS_TEXT,
-  asrProfile.condition_on_previous_text === true,
-);
+if (process.env.TRANSCRIBE_MLX_MODEL) {
+  console.error(`[transcribe] local Cohere ignores --model ${process.env.TRANSCRIBE_MLX_MODEL}; it uses ${modelLabel} (CYCLONE_COHERE_MODEL)`);
+}
+if (requestedLanguage && !COHERE_LANGS.has(requestedLanguage)) {
+  console.error(`local Cohere does not support language ${requestedLanguage}`);
+  process.exit(2);
+}
 const openccRequested = process.env.TRANSCRIBE_OPENCC !== "0";
 
 const startedAt = new Date();
-const mlxCommand = process.env.TRANSCRIBE_MLX_COMMAND || "mlx_whisper";
-if (!mlxCommand) {
-  console.error("Trusted local MLX Whisper executable is unavailable.");
-  process.exit(2);
-}
+const command = path.join(cohereVenv(), "bin", "python");
+const engineName = "cohere-transcribe";
 const sourceFile = resolvePackagePath(
   [
     manifest.source_files?.[0]?.path,
@@ -72,29 +68,13 @@ if (!sourceFile || !fs.existsSync(sourceFile)) {
   process.exit(2);
 }
 
-const outputDir = path.join(packagePath, "transcripts", `mlx-${modelSlug(modelLabel)}`);
+const outputDir = path.join(packagePath, "transcripts", `cohere-${modelSlug(modelLabel)}`);
 fs.mkdirSync(outputDir, { recursive: true });
 
 const tmpDir = makeRunTempDir("mlx-transcribe-");
-const rawOutputName = "raw";
-const rawJsonPath = path.join(tmpDir, `${rawOutputName}.json`);
 
 try {
-  runMlxWhisper({
-    command: mlxCommand,
-    sourceFile,
-    tmpDir,
-    outputName: rawOutputName,
-    model: modelPath,
-    language: requestedLanguage,
-    conditionOnPreviousText,
-  });
-
-  if (!fs.existsSync(rawJsonPath)) {
-    throw new Error(`mlx-whisper did not produce JSON output: ${rawJsonPath}`);
-  }
-
-  const raw = JSON.parse(fs.readFileSync(rawJsonPath, "utf8"));
+  const raw = await runCohere({ sourceFile, tmpDir, language: requestedLanguage });
   const sourceLabel = sourceFile;
   const detectedLanguage = String(raw.language || "").trim();
   const effectiveLanguage = requestedLanguage || detectedLanguage;
@@ -120,27 +100,26 @@ try {
     "utf8",
   );
   fs.writeFileSync(segmentsPath, JSON.stringify({ segments }, null, 2) + "\n", "utf8");
-  fs.writeFileSync(mdPath, renderMarkdown(modelLabel, sourceLabel, segments), "utf8");
+  fs.writeFileSync(mdPath, renderMarkdown(modelLabel, sourceLabel, segments, engineName), "utf8");
   fs.writeFileSync(srtPath, renderSrt(segments), "utf8");
   fs.writeFileSync(vttPath, renderVtt(segments), "utf8");
 
   const finishedAt = new Date();
   manifest.transcription_candidates = manifest.transcription_candidates || [];
   manifest.transcription_candidates.push({
-    engine: "mlx-whisper",
+    engine: engineName,
     model: modelLabel,
     model_cache: "caller-selected",
     cloud_api_used: false,
-    command: mlxCommand,
+    command,
     language: effectiveLanguage || "unknown",
     language_requested: requestedLanguage || "auto",
     language_detected: detectedLanguage || "",
     requires_metal: true,
-    condition_on_previous_text: conditionOnPreviousText,
     postprocess_opencc_requested: openccRequested,
     postprocess_opencc_applied: postprocessApplied,
     quality_warnings: detectQualityWarnings(segments),
-    sandbox_note: "Codex sandbox may not expose Metal; run mlx_whisper through an approved unsandboxed command.",
+    sandbox_note: "Codex sandbox may not expose Metal; run local Cohere through an approved unsandboxed command.",
     source_audio: path.relative(packagePath, sourceFile),
     output_json: path.relative(packagePath, jsonPath),
     output_md: path.relative(packagePath, mdPath),
@@ -165,44 +144,22 @@ try {
     segments: segments.length,
     textLength: text.length,
     language: effectiveLanguage || "unknown",
-    conditionOnPreviousText,
   }, null, 2));
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-function runMlxWhisper({ command, sourceFile, tmpDir, outputName, model, language, conditionOnPreviousText }) {
-  const childEnv = { ...process.env };
-  const result = spawnSync(command, [
-    sourceFile,
-    ...(language ? ["--language", language] : []),
-    "--output-format", "json",
-    "--output-dir", tmpDir,
-    "--output-name", outputName,
-    "--model", model,
-    "--condition-on-previous-text", conditionOnPreviousText ? "True" : "False",
-  ], {
-    env: childEnv,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  if (result.status === 0) return;
-
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
-  const stderr = result.stderr || "";
-  if (stderr.includes("No Metal device available")) {
-    throw new Error(
-      "mlx_whisper could not access the Metal GPU. Run this command outside the Codex sandbox or approve an unsandboxed mlx_whisper execution.",
-    );
-  }
-  if (result.error?.code === "ENOENT") {
-    throw new Error(
-      `mlx-whisper command not found: ${command}. Install with \`pipx install --python /usr/local/bin/python3.13 mlx-whisper\`.`,
-    );
-  }
-  throw new Error(`${command} failed with exit code ${result.status}`);
+// ffmpeg 轉 16 kHz 單聲道 WAV（暫存資料夾，結束時整個刪掉）→ 轉錄 → 一句一段（秒）：{ language, segments[{start,end,text}] }
+async function runCohere({ sourceFile, tmpDir, language }) {
+  const ffmpeg = resolveFfmpegCommand();
+  if (!ffmpeg) throw new Error("ffmpeg is required for local Cohere");
+  const wav = path.join(tmpDir, "audio.wav");
+  const r = spawnSync(ffmpeg, ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", sourceFile, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav],
+    { encoding: "utf8", stdio: ["ignore", "ignore", "pipe"] });
+  if (r.status !== 0) throw new Error("ffmpeg WAV extraction for local Cohere failed: " + String(r.stderr || "").split("\n").slice(-2).join(" "));
+  const lang = language || "auto";
+  const segments = await transcribeCohere(wav, { lang });
+  return { language: language || "", segments: sentencesFromCohere(segments, lang) };
 }
 
 function normalizeSegments(raw, source) {
@@ -224,19 +181,16 @@ function normalizeSegments(raw, source) {
       end: roundSeconds(segment.end || segment.start || 0),
       text: normalizeText(segment.text || ""),
       source,
-      avg_logprob: segment.avg_logprob,
-      compression_ratio: segment.compression_ratio,
-      no_speech_prob: segment.no_speech_prob,
     }))
     .filter((segment) => segment.text);
 }
 
-function renderMarkdown(modelName, source, segments) {
+function renderMarkdown(modelName, source, segments, engine) {
   const lines = [
-    "# MLX Whisper Transcription",
+    "# Local Cohere Transcription",
     "",
     `- Model: \`${modelName}\``,
-    "- Engine: `mlx-whisper`",
+    `- Engine: \`${engine}\``,
     `- Source: \`${source}\``,
     "",
     "## Segments",
@@ -327,16 +281,9 @@ function resolvePortablePackagePath(value, manifestData) {
   return "";
 }
 
-function parseBooleanEnv(value, defaultValue) {
-  if (value === undefined || value === "") return defaultValue;
-  if (/^(1|true|yes)$/i.test(value)) return true;
-  if (/^(0|false|no)$/i.test(value)) return false;
-  return defaultValue;
-}
-
 function modelSlug(value) {
   return String(value)
-    .replace(/^mlx-community\//, "")
+    .replace(/^CohereLabs\//, "")
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
 }

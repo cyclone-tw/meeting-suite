@@ -2,8 +2,8 @@
 // replacement guards, ZeroType import filtering, the optional private Wiki
 // vocabulary and the MacBook-only import command. All names and paths are
 // synthetic; nothing here reads the real ZeroType table or the real Wiki.
-// The two vocabulary notes come from a wiki tool (#197); here that is
-// test/helpers/fake-wiki.mjs, which serves files under FAKE_WIKI_ROOT. Reading
+// The two vocabulary notes come from the wiki MCP (#197, #212); here that is
+// test/helpers/fake-wiki.mjs, a fake MCP that serves files under FAKE_WIKI_ROOT. Reading
 // through the wiki, its cache and the harvest write-back are in vocabulary-wiki.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -34,12 +34,12 @@ const EXAMPLE = JSON.parse(fs.readFileSync(path.join(TOOL_ROOT, "config", "asr-p
 // 測試用的使用者設定：兩篇詞彙筆記在假 wiki 的這兩個位置（假 wiki 的根目錄就是各測試的暫存 home）
 const PROFILE = {
   vocabulary: { "夜圈": "頁籤", "開衣修": "開 issue" },
-  wiki_cli: "fake-wiki",
+  wiki_mcp_url: "https://wiki.example.com/mcp",
   shared_vocabulary: { wiki_path: "notes/transcription-vocabulary.md" },
   private_vocabulary: { wiki_path: "notes/asr-private.md" },
 };
 useTestProfile(PROFILE);
-const WIKI = useFakeWiki();
+const WIKI = await useFakeWiki();
 // 子程序的環境：暫存 home 同時是假 wiki 的根目錄
 const homeEnv = (home) => ({ ...process.env, CYCLONE_ASR_OWNER_HOME: home, FAKE_WIKI_ROOT: home });
 
@@ -304,7 +304,7 @@ test("shared vocabulary: unusable lines are counted once, without echoing them",
   const note = PROFILE.shared_vocabulary.wiki_path;
   writeNote(home, note, SHARED_NOTE);
   const warnings = [];
-  const loaded = loadSharedVocabulary({ source: { note, bin: WIKI }, cacheDir: path.join(home, "cache"), env: homeEnv(home), warn: (m) => warnings.push(m) });
+  const loaded = loadSharedVocabulary({ source: { note, wiki: WIKI }, cacheDir: path.join(home, "cache"), env: homeEnv(home), warn: (m) => warnings.push(m) });
   assert.deepEqual(loaded.fixed, { Adah: "Ada", "夜圈": "頁籤" });
   assert.equal(loaded.path, note);
   assert.match(loaded.sha256, /^[0-9a-f]{64}$/);

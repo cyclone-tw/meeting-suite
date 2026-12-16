@@ -7,6 +7,7 @@
 // 有剪輯（project.cuts）時，SRT 與說明欄的章節時間換算成剪輯後的時間，對得上剪好的影片（recording-transcriber#4）。
 // 外語影片（project.lang 不是 zh，#56）：subtitles.srt 是原文，另外寫 subtitles.zh-TW.srt（中文譯文）。
 //   <名稱>-字幕.mp4        燒字幕後的影片
+// project.title 是使用者改的標題（#235，titleOf），檔名不跟著改。
 // 最近開過的專案清單只記路徑與名稱，放 ~/.local/state/cyclone-subtitle-studio/recent.json。
 
 import fs from "node:fs";
@@ -92,7 +93,10 @@ export function validateCues(cues) {
     }
     if (Array.isArray(c.ai)) {
       const ai = c.ai.filter((e) => typeof e?.find === "string" && typeof e?.replace === "string").slice(0, 10)
-        .map((e) => ({ find: e.find.slice(0, 80), replace: e.replace.slice(0, 80) }));
+        .map((e) => ({ find: e.find.slice(0, 80), replace: e.replace.slice(0, 80),
+          // agent 透過 MCP 改的（#213）：誰改的、哪一批，網頁整批改回用
+          ...(typeof e.by === "string" && /^[a-z][a-z0-9-]{0,30}$/.test(e.by) ? { by: e.by } : {}),
+          ...(typeof e.batch === "string" && /^[a-z0-9-]{1,60}$/.test(e.batch) ? { batch: e.batch } : {}) }));
       if (ai.length) cue.ai = ai;
     }
     // 分軌標的講者（#126）；名字已經寫在字幕文字裡，這裡只留著給重標用
@@ -114,6 +118,21 @@ export function keepTranslations(incoming, current) {
 export function validateDescription(text) {
   if (typeof text !== "string" || text.length > MAX_DESCRIPTION) throw new Error("說明欄格式不對");
   return text;
+}
+
+// 專案標題（#235）：使用者改過的優先，再來是 AI 建議的 YouTube 標題，都沒有就用影片檔名。
+// 只是名稱：影片檔名不改（錄影時間、「<名稱>-字幕」資料夾、Craig 分軌對應都靠檔名）。
+// Drive 資料夾、影片庫、YouTube 上傳預設、交接單與會後總結的標題都用它。
+export const TITLE_MAX = 100;   // 和 YouTube 標題上限一樣
+export function titleOf(p) {
+  return String(p?.title || "").trim() || String(p?.youtube_suggest?.title || "").trim() || String(p?.name || "");
+}
+// 使用者輸入的標題：換行與控制字元換成空白、連續空白收成一個、去掉頭尾；空字串代表不設（回到預設）。
+// 不是字串或超過 TITLE_MAX 字回傳 null
+export function cleanTitle(text) {
+  if (typeof text !== "string") return null;
+  const t = text.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return [...t].length > TITLE_MAX ? null : t;
 }
 
 // AI 改過的字標在含有修正結果的字幕上，讓校對時先看這些

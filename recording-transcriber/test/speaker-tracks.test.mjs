@@ -111,6 +111,17 @@ test("alignment: the video may also start before the tracks; unrelated audio sco
   assert.ok(aligned(a) && a.peak_z > MIN_PEAK_Z, `同一場：突出度 ${a.peak_z}`);
 });
 
+test("#233 alignment: a video that starts long after the tracks is found around the offset the start times give", () => {
+  const tracks = fakeTracks(50, 11);
+  const truth = { offset_ms: 35 * 60_000, drift: 0, ref_ms: 0 };
+  const v = fakeVideo(tracks, truth, 10);
+  const plain = alignTracks(v, tracks, { maxLagMs: 60_000 });
+  assert.ok(!aligned(plain), "只在 0 附近找：找不到");
+  const a = alignTracks(v, tracks, { maxLagMs: 60_000, centerMs: 35 * 60_000 + 20_000 });   // 檔名時間差和真的差 20 秒也行
+  assert.ok(aligned(a), `相關 ${a.corr}、突出度 ${a.peak_z}`);
+  assert.ok(Math.abs(a.offset_ms - truth.offset_ms) <= 10, `offset ${a.offset_ms}`);
+});
+
 test("alignment: a repeating sound matches at many offsets and is refused as ambiguous", () => {
   const n = 10 * 60 * 100, t = new Float32Array(n);
   for (let i = 0; i < n; i++) t[i] = i % 1000 < 300 ? 1e6 : 0;   // 每 10 秒響 3 秒
@@ -331,6 +342,10 @@ test("matching a Craig zip to a video by its start time", () => {
   const start = Date.parse("2026-10-30T13:02:20Z");
   assert.equal(pickCraig(list, start, 6_346_000).file, "這場");
   assert.equal(pickCraig(list, Date.parse("2026-10-20T13:00:00Z"), 3_600_000), null, "差太多的不算");
+  // #233：會議中途才開始錄影，Craig 早 35 分鐘開始錄也算；早超過 4 小時不算
+  const late = [c("2026-12-08T11:04:55Z", "早開始的這場")];
+  assert.equal(pickCraig(late, Date.parse("2026-12-08T11:39:55Z"), 875_633)?.file, "早開始的這場");
+  assert.equal(pickCraig(late, Date.parse("2026-12-08T15:05:00Z"), 875_633), null);
   assert.equal(pickCraig(list, NaN, 0), null);
 });
 

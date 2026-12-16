@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { applyEdits, chunkText } from "./subtitle-text.mjs";
 import { parseJsonReply } from "./claude-stream.mjs";
-import { openProofreader } from "./proofreaders.mjs";
+import { WEB_SEARCH_AGENTS, openProofreader } from "./proofreaders.mjs";
 import { liveCues, shortsFromAi } from "./shorts.mjs";
 
 export function correctionsFile(env = process.env) {
@@ -257,7 +257,8 @@ export async function nameFixes(cues, instruction, { session, proofreader = "cla
 // sources（#192）：{ web, wiki } 外部來源，只有 claude 收（伺服器先擋其他校對者）；沒帶就是不開任何工具
 export async function askVideo(system, prompt, { session, proofreader = "claude", signal, sources } = {}) {
   const own = !session;
-  if (sources && proofreader !== "claude") throw new Error("external sources need the claude proofreader");
+  if (sources?.wiki && proofreader !== "claude") throw new Error("the wiki source needs the claude proofreader");
+  if (sources?.web && !WEB_SEARCH_AGENTS.includes(proofreader)) throw new Error("web search needs the claude or claude-api proofreader");
   const s = session || openProofreader(proofreader, system, sources ? { sources } : {});
   const stop = () => s.close();
   signal?.addEventListener("abort", stop, { once: true });

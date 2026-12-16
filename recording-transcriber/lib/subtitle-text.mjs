@@ -26,20 +26,9 @@ export function charsFromSoniox(tokens) {
   return out;
 }
 
-// mlx_whisper --word-timestamps 的 JSON：segments[].words[]{word, start, end}（秒）
-export function charsFromWhisper(result) {
-  const out = [];
-  for (const seg of result?.segments || []) {
-    for (const w of seg.words || []) {
-      spread(String(w.word ?? ""), Math.round(w.start * 1000), Math.round(w.end * 1000), null, out);
-    }
-  }
-  return out;
-}
-
 export const textOf = (chars) => chars.map((x) => x.c).join("");
 
-// Whisper 常在中文後面用半形標點，換成全形（長度不變，時間不受影響）。
+// Whisper（Groq、OpenAI）與 Cohere 常在中文後面用半形標點，換成全形（長度不變，時間不受影響）。
 export function fullWidthPunct(text) {
   return text.replace(/([㐀-鿿]),/gu, "$1，").replace(/([㐀-鿿])\?/gu, "$1？").replace(/([㐀-鿿])!/gu, "$1！");
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Unified transcript orchestrator. Decides the source type (YouTube URL vs local
-// audio), routes to an engine (captions / apify / groq / mlx / whisper / auto), runs
+// audio), routes to an engine (captions / apify / groq / cohere / local / whisper / auto), runs
 // post-processing, and lays out a transcript package:
 //   <out>/{manifest.json, source/, transcripts/<engine>/, outputs/}
 //
@@ -10,10 +10,13 @@
 // Engine selection (auto) is an ordered candidate list; a failing candidate
 // falls through to the next and the reason is recorded in
 // manifest.engine_fallbacks:
-//   YouTube, MLX available: mlx (shared ASR profile on every host) -> captions
-//   YouTube, no MLX:        captions -> apify (token hosts) -> groq
-//   Local file:             mlx when available, otherwise groq.
-//   Explicit --engine:      exactly that engine, no fallback.
+//   Local engine (#225): local Cohere, only when installed on this host
+//   (local MLX Whisper was retired in #228).
+//   YouTube, Cohere installed: cohere -> captions
+//   YouTube, no Cohere:        captions -> apify (token hosts) -> groq
+//   Local file:                cohere when available, otherwise groq.
+//   --engine local:            cohere only, never a cloud engine (iCloud jobs).
+//   Other explicit --engine: exactly that engine, no fallback.
 // Groq is never an automatic fallback once a local engine exists.
 //
 // Media retention: downloaded or copied media is removed when the run ends
@@ -38,10 +41,11 @@ import {
   writeCleanupReceipt,
 } from "../lib/media-cleanup.mjs";
 import { resolveFfmpegCommand } from "../lib/local-tools.mjs";
+import { cohereAvailable } from "../lib/cohere-local.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TOOL_ROOT = path.resolve(__dirname, "..");
-const VALID_ENGINES = new Set(["auto", "captions", "apify", "groq", "mlx", "whisper"]);
+const VALID_ENGINES = new Set(["auto", "local", "captions", "apify", "groq", "cohere", "whisper"]);
 
 // --- args / usage ---
 
@@ -55,7 +59,6 @@ function parseArgs(argv) {
     diarize: false,
     out: "",
     model: "",
-    mlxConditionOnPreviousText: "",
     force: false,
     groqDryRun: false,
     groqMaxCostUsd: "",
@@ -76,8 +79,8 @@ function parseArgs(argv) {
     else if (a.startsWith("--out=")) opts.out = a.slice(6);
     else if (a === "--model") opts.model = args[++i];
     else if (a.startsWith("--model=")) opts.model = a.slice(8);
-    else if (a === "--condition-on-previous-text") opts.mlxConditionOnPreviousText = args[++i];
-    else if (a.startsWith("--condition-on-previous-text=")) opts.mlxConditionOnPreviousText = a.slice(29);
+    else if (a === "--condition-on-previous-text") i++; // 舊參數（MLX Whisper，#228 退役）：接受但忽略
+    else if (a.startsWith("--condition-on-previous-text=")) continue;
     else if (a === "--force") opts.force = true;
     else if (a === "--groq-dry-run") opts.groqDryRun = true;
     else if (a === "--groq-max-cost-usd") opts.groqMaxCostUsd = args[++i];
@@ -113,13 +116,13 @@ Source:
   <local-file>    path to a local audio file (m4a/mp3/wav/flac)
 
 Options:
-  --engine <auto|captions|apify|groq|mlx|whisper> default: auto
+  --engine <auto|local|captions|apify|groq|cohere|whisper> default: auto
+                                               (local = cohere; never cloud)
   --out <package-dir>                            default: ./transcript-package-<timestamp>
-  --model <model>                                ASR model override (MLX/Groq)
+  --model <model>                                Groq model override
   --language <auto|en|zh|...>                    default: config/asr-profile.json (auto = detect)
   --keep-media                                   keep downloaded/copied media (default: removed at end)
   --no-handoff                                   do not write the agent handoff to iCloud <icloud_inbox>/to-wiki
-  --condition-on-previous-text <true|false>      MLX previous-text conditioning (default: false)
   --groq-max-cost-usd <amount>                   Groq per-run cap (default: 0.35)
   --groq-dry-run                                 estimate Groq cost without API calls
   --force                                        intentionally re-run / override Groq cost guard
@@ -186,30 +189,28 @@ export function planEngine(source, opts) {
 
 export function planEngineCandidates(source, opts) {
   validateEngine(opts);
+  const local = cohereAvailable() ? ["cohere"] : [];
+  if (opts.engine === "local") {
+    if (!local.length) throw new Error("no local transcription engine on this host (install local Cohere, docs/setup.md)");
+    return local;
+  }
   if (opts.engine !== "auto") return [opts.engine];
-  const mlx = isMlxAvailable();
   if (isYouTubeUrl(source)) {
-    if (mlx) return ["mlx", "captions"];
+    if (local.length) return [...local, "captions"];
     const candidates = ["captions"];
     if (isApifyAvailable()) candidates.push("apify");
     candidates.push("groq");
     return candidates;
   }
-  return [mlx ? "mlx" : "groq"];
+  return local.length ? local : ["groq"];
 }
 
 function validateEngine(opts) {
+  if (opts.engine === "mlx") throw usageError("--engine mlx (local MLX Whisper) was retired (#228); use --engine cohere or local");
   if (!VALID_ENGINES.has(opts.engine)) {
     throw new Error("unknown transcript engine; refusing source processing");
   }
   normalizeLanguage(opts.language || "auto");
-}
-
-function isMlxAvailable() {
-  const command = process.env.TRANSCRIBE_MLX_COMMAND || "mlx_whisper";
-  if (command.includes(path.sep)) return fs.existsSync(command);
-  const result = spawnSync("which", [command], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  return result.status === 0 && Boolean(result.stdout.trim());
 }
 
 function prepareSource(source, outDir, opts, needAudio) {
@@ -281,7 +282,7 @@ export function cleanVtt(raw) {
 // first was the captions-route twin of the "English forced into Chinese" bug.
 // Without en-orig the original language is unknown; zh stays ahead of plain en
 // on purpose (the default audience), and captions are only a fallback
-// behind MLX now.
+// behind local Cohere now.
 function pickBestCaption(files) {
   for (const re of [/\.en-orig\./i, /zh-Hant|zh-Hans|\.zh\b/i, /\.en\b/i, /\.ja\b/i, /\.ko\b/i]) {
     const f = files.find((x) => re.test(x));
@@ -366,7 +367,7 @@ async function runApify(source, outDir, manifest, opts) {
 // transcribe-package.mjs (whisper) expects audio/extracted.mp3 (or
 // manifest.audio.extracted_mp3), unlike the groq engine which reads
 // source_files. Materialize an MP3 there from the package source audio so the
-// local Whisper engine can run without a meeting-style pre-extracted layout.
+// transformers.js Whisper engine can run without a meeting-style pre-extracted layout.
 // OpenCC/vocabulary post-processing runs inside transcribe-package.mjs (#620);
 // VAD is still Groq-only.
 function ensureWhisperAudio(outDir, manifest) {
@@ -390,16 +391,13 @@ function ensureWhisperAudio(outDir, manifest) {
   writeManifest(outDir, manifest);
 }
 
-function runSpawnEngine(scriptName, outDir, opts) {
-  const env = { ...process.env };
+function runSpawnEngine(scriptName, outDir, opts, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
   if (opts.vad) env.GROQ_VAD = "1";
   if (opts.opencc) env.GROQ_OPENCC = "1";
   env.TRANSCRIBE_OPENCC = opts.opencc ? "1" : "0";
   if (opts.model && scriptName === "transcribe-groq.mjs") env.GROQ_TRANSCRIBE_MODEL = opts.model;
   else if (opts.model) env.TRANSCRIBE_MLX_MODEL = opts.model;
-  if (opts.mlxConditionOnPreviousText) {
-    env.TRANSCRIBE_MLX_CONDITION_ON_PREVIOUS_TEXT = opts.mlxConditionOnPreviousText;
-  }
   if (opts.language) env.TRANSCRIBE_LANGUAGE = opts.language;
   if (opts.groqMaxCostUsd) env.GROQ_TRANSCRIBE_MAX_COST_USD = opts.groqMaxCostUsd;
   if (opts.groqDryRun) env.GROQ_TRANSCRIBE_DRY_RUN = "1";
@@ -416,7 +414,7 @@ function runSpawnEngine(scriptName, outDir, opts) {
 
 // --- main ---
 
-const AUDIO_ENGINES = new Set(["groq", "mlx", "whisper"]);
+const AUDIO_ENGINES = new Set(["groq", "cohere", "whisper"]);
 
 function firstLine(value) {
   return String(value || "").split("\n").map((line) => line.trim()).filter(Boolean)
@@ -427,7 +425,7 @@ async function runEngine(engine, outDir, manifest, opts) {
   if (engine === "captions") return runCaptions(opts.source, outDir, manifest, opts);
   if (engine === "apify") return runApify(opts.source, outDir, manifest, opts);
   if (engine === "groq") { runSpawnEngine("transcribe-groq.mjs", outDir, opts); return {}; }
-  if (engine === "mlx") { runSpawnEngine("transcribe-mlx.mjs", outDir, opts); return {}; }
+  if (engine === "cohere") { runSpawnEngine("transcribe-mlx.mjs", outDir, opts); return {}; }
   if (engine === "whisper") {
     ensureWhisperAudio(outDir, manifest);
     runSpawnEngine("transcribe-package.mjs", outDir, opts);

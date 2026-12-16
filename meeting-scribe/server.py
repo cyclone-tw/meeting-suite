@@ -3573,7 +3573,7 @@ def agent_available():
     return claude_available() or (AGENT_SETTINGS["fallback"] == "codex" and _executable(find_codex()))
 
 
-# ---- 本機 ASR 引擎（Mac 上的 MLX Whisper，音訊不離開這台） ----
+# ---- 本機 ASR 引擎（Mac 上的 Cohere Transcribe，音訊不離開這台） ----
 
 SAMPLE_RATE = 16000
 BYTES_PER_MS = SAMPLE_RATE * 2 // 1000
@@ -3582,7 +3582,7 @@ MAX_WINDOW_MS = 10000       # 最長一段；到了就在最安靜的地方切
 FRAME_MS = 100
 QUIET_DB = -40              # 這麼安靜就算停頓，可以切
 PAUSE_DB = -45              # 切點這麼安靜，當成換段
-SILENT_DB = -60             # 一段裡最大聲的 100 ms 都這麼安靜，才當成沒人講話、不辨識（Whisper 對靜音會亂生字）
+SILENT_DB = -60             # 一段裡最大聲的 100 ms 都這麼安靜，才當成沒人講話、不辨識（模型對靜音會亂生字）
 TARGET_PEAK_DB = -20        # 小聲的段落先放大到最大聲的 100 ms 約這麼大再辨識（手機放桌上收遠處講話）
 MAX_BOOST_DB = 30
 FLAT_NOISE_DB = 2.5         # 小聲段落最大聲只比平均高這麼一點：平平的底噪、沒有講話起伏，放大只會讓模型亂生字
@@ -3592,17 +3592,24 @@ MAX_TERMS_CHARS = 400
 ASR_TIMEOUT = 120
 ASR_IDLE_SECONDS = 10 * 60  # 模型這麼久沒用就關掉 worker，把記憶體還回去
 HF_HUB = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"
-ASR_PYTHON = Path.home() / ".local" / "pipx" / "venvs" / "mlx-whisper" / "bin" / "python"
-ASR_SCRIPT = HERE / "asr_worker.py"
+# Cohere Transcribe（recording-transcriber#225）：跟字幕工作室共用同一個 mlx-audio 環境與模型快取，
+# 安裝步驟在 recording-transcriber 的 docs/setup.md「本機 Cohere」
+COHERE_PYTHON = Path.home() / ".local" / "venvs" / "mlx-audio" / "bin" / "python"
+COHERE_SCRIPT = HERE / "cohere_worker.py"
+# 給本機辨識程序的環境變數只留這些：mlx-audio 是外部套件，不把金鑰（Soniox、Claude）帶過去
+ASR_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "HF_HOME", "HF_HUB_CACHE")
 
-# 即時用 Whisper large-v3 turbo：7 秒一窗時準確度和 large-v3 相當、快約一倍，也不會卡在溫度回退（#70）。
-# 錄音檔轉逐字稿（recording-transcriber）仍用 large-v3。Breeze 實測不採用（#55）。
-# revision 給 None 就用快取裡 refs/main 指的版本；要換成社群轉換的模型時才釘住版本
+# 本機只有 Cohere Transcribe 2.0 nano（Cyclone 2026-12-08，recording-transcriber#225）：一段 7 秒約 0.2 秒，
+# 不吃專有名詞提示，輸出簡體（頁面照常轉台灣繁體）。本機 MLX Whisper（large-v3 turbo）已退役
+# （recording-transcriber#228、#245）：比較後 Cohere 快 6–12 倍、記憶體約一半，準確度相當或較好。選單照這裡的順序排。
+# revision 給 None 就用快取裡 refs/main 指的版本；要換成社群轉換的模型時才釘住版本。
+# python：(覆寫用的環境變數, 預設位置)；script：這個引擎的 worker
 LOCAL_ENGINES = {
-    "whisper": {"label": "Whisper large-v3 turbo（本機）", "repo": "mlx-community/whisper-large-v3-turbo", "revision": None},
+    "cohere": {"label": "Cohere Transcribe（本機）", "repo": "CohereLabs/cohere-transcribe-2.0-nano", "revision": None,
+               "python": ("MEETING_SCRIBE_COHERE_PYTHON", COHERE_PYTHON), "script": COHERE_SCRIPT},
 }
 
-# Whisper 在安靜或雜音段常生出的字幕站口白
+# 辨識模型在安靜或雜音段常生出的字幕站口白（Whisper 時代留下的過濾，Cohere 照用，不會誤刪一般句子）
 HALLUCINATIONS = re.compile(r"字幕由|字幕提供|請不吝|點贊|订阅|訂閱|打賞|謝謝觀看|谢谢观看|感谢观看|(?:謝謝|谢谢|感謝|感谢)(?:大家|各位)?的?收看|Amara\.org|中文字幕|明鏡與點點")
 REPEAT = re.compile(r"(.{2,12}?)\1{2,}")
 
@@ -3624,17 +3631,20 @@ def model_dir(engine, hub=None):
     return path if (path / "config.json").is_file() and has_weights else None
 
 
-def asr_python():
-    p = Path(os.environ.get("MEETING_SCRIBE_ASR_PYTHON") or ASR_PYTHON)
-    return p if p.is_file() and os.access(p, os.X_OK) else None
+def asr_python(engine="cohere"):
+    """這個本機引擎的 python；沒裝好回 None。"""
+    env_key, default = (LOCAL_ENGINES.get(engine) or {}).get("python") or (None, None)
+    raw = os.environ.get(env_key) if env_key else None
+    p = Path(raw) if raw else default
+    return p if p and p.is_file() and os.access(p, os.X_OK) else None
 
 
 def local_asr_supported():
-    """MLX Whisper 只能跑在 Apple 晶片的 macOS；Linux 主機（#108）上一律不能用。"""
+    """MLX（Cohere）只能跑在 Apple 晶片的 macOS；Linux 主機（#108）上一律不能用。"""
     return sys.platform == "darwin" and platform.machine() == "arm64"
 
 
-LOCAL_UNSUPPORTED = "這台主機不能跑本機 Whisper（只支援 Apple 晶片的 Mac），請改用 Soniox"
+LOCAL_UNSUPPORTED = "這台主機不能跑本機辨識（只支援 Apple 晶片的 Mac），請改用 Soniox"
 
 
 def frame_db(pcm, start, n):
@@ -3682,7 +3692,7 @@ def pick_cut(pcm, ending=False):
 
 
 def clean_segments(segments):
-    """去掉字幕站口白、連續重複的段落與段內重複（Whisper 雜音時會鬼打牆）。"""
+    """去掉字幕站口白、連續重複的段落與段內重複（收音差時模型會鬼打牆）。"""
     out, last = [], None
     for s in segments:
         text = REPEAT.sub(r"\1", (s.get("text") or "").strip())
@@ -3694,7 +3704,8 @@ def clean_segments(segments):
 
 
 class AsrWorker:
-    """一個常駐 mlx-whisper 程序，一次只載一個模型；換模型就重開。各場會議共用，鎖住一次辨識一段。"""
+    """一個常駐本機辨識程序，一次只載一個模型；換模型（或換引擎）就重開。各場會議共用，鎖住一次辨識一段。
+    command 有給（測試）就一律用它，環境變數照原樣傳。"""
 
     def __init__(self, command=None, clock=time.monotonic):
         self.command = command
@@ -3703,25 +3714,31 @@ class AsrWorker:
         self.proc = None
         self.lines = None
         self.model = None
+        self.engine = None
         self.last_used = clock()
         self.seq = 0
 
-    def _cmd(self):
+    def _cmd(self, engine):
         if self.command:
             return self.command
-        py = asr_python()
+        py = asr_python(engine)
         if not py:
-            raise RuntimeError("這台主機沒有 mlx-whisper 環境")
-        return [str(py), "-I", str(ASR_SCRIPT)]
+            raise RuntimeError("這台主機沒有這個本機引擎的執行環境")
+        return [str(py), "-I", str(LOCAL_ENGINES[engine]["script"])]
 
-    def _start(self, model):
-        env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+    def _start(self, model, engine):
+        cmd = self._cmd(engine)
+        if self.command:
+            env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+        else:
+            env = {k: os.environ[k] for k in ASR_ENV_KEYS if k in os.environ}
+            env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
         self.proc = subprocess.Popen(
-            self._cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", bufsize=1, env=env,
         )
         self.lines = queue.Queue()
-        self.model = model
+        self.model, self.engine = model, engine
 
         def pump(out, q):
             for line in out:
@@ -3731,7 +3748,7 @@ class AsrWorker:
         threading.Thread(target=pump, args=(self.proc.stdout, self.lines), daemon=True).start()
 
     def _stop(self):
-        proc, self.proc, self.model = self.proc, None, None
+        proc, self.proc, self.model, self.engine = self.proc, None, None, None
         if proc:
             try:
                 proc.stdin.close()
@@ -3742,13 +3759,13 @@ class AsrWorker:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    def transcribe(self, model, pcm_bytes, prompt=""):
+    def transcribe(self, model, pcm_bytes, prompt="", engine="cohere"):
         with self.lock:
             self.last_used = self.clock()
-            if self.proc and (self.proc.poll() is not None or self.model != model):
+            if self.proc and (self.proc.poll() is not None or self.model != model or self.engine != engine):
                 self._stop()
             if not self.proc:
-                self._start(model)
+                self._start(model, engine)
             self.seq += 1
             req = {"id": self.seq, "model": model, "pcm_b64": base64.b64encode(pcm_bytes).decode(), "prompt": prompt}
             # worker 卡住不讀 stdin 時 write 會一直擋著；到時間就砍掉程序，write 會丟 OSError
@@ -4182,7 +4199,25 @@ def parse_draft_meta(raw):
     out["context"] = ctx
     if clean_ai_lang(raw.get("ai_lang")):   # AI 產出語言（#202）；舊暫存沒有，當中文
         out["ai_lang"] = raw["ai_lang"]
+    # 各家轉錄送了多長（#238，{"引擎:用法": 毫秒}）與 Gemini 匯入的實際 token 數：接回這場時費用才算得對；舊暫存沒有
+    spend = raw.get("asr_spend")
+    if spend is not None:
+        if not isinstance(spend, dict) or len(spend) > 12 or not all(
+                isinstance(k, str) and ASR_SPEND_KEY.match(k) and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= ASR_SPEND_MAX_MS
+                for k, v in spend.items()):
+            raise ValueError("暫存資料格式錯誤")
+        out["asr_spend"] = spend
+    tokens = raw.get("asr_tokens")
+    if tokens is not None:
+        if not isinstance(tokens, dict) or set(tokens) != {"audio_in", "text_out"} or not all(
+                isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10 ** 9 for v in tokens.values()):
+            raise ValueError("暫存資料格式錯誤")
+        out["asr_tokens"] = tokens
     return out
+
+
+ASR_SPEND_KEY = re.compile(r"^[a-z]{2,20}:[a-z_]{2,20}$")
+ASR_SPEND_MAX_MS = 48 * 3600 * 1000
 
 
 # ---- 桌面透明字幕（#32）：網頁把字幕列轉送給 MacBook 上的「會議字幕」小程式 ----
@@ -4265,6 +4300,7 @@ class LocalAsrSession:
         self.base_ms = 0          # self.pcm 開頭對應會議開始後的毫秒數
         self.last_seq = 0         # 頁面送音訊的序號：回應遺失後重送同一包時丟掉（#76）
         self.model = None
+        self.engine = "cohere"
         self.prompt = ""
         self.closed = False
         self.ending = False
@@ -4273,10 +4309,10 @@ class LocalAsrSession:
         self.last_activity = clock()
         self.started = False
 
-    def configure(self, model, prompt, offset_ms=0):
+    def configure(self, model, prompt, offset_ms=0, engine="cohere"):
         # 連按兩次開始或重試會同時進來，檢查和設定要在同一個鎖裡，才不會開兩條 _run
         with self.cond:
-            self.model, self.prompt = str(model), prompt
+            self.model, self.prompt, self.engine = str(model), prompt, engine
             if self.started:
                 return
             self.started = True
@@ -4372,7 +4408,7 @@ class LocalAsrSession:
             window.byteswap()
         try:
             data = window.tobytes()
-            segments, ms = self.worker.transcribe(self.model, data, self.prompt)
+            segments, ms = self.worker.transcribe(self.model, data, self.prompt, self.engine)
         except Exception as e:  # noqa: BLE001
             self._emit({"type": "error", "error": f"本機辨識失敗（{type(e).__name__}）"})
             return
@@ -4385,20 +4421,23 @@ class LocalAsrSession:
 def engines_status(api_key, hub=None, key_mode="server"):
     """reason：unsupported＝這台主機不能跑（Linux、Intel Mac），missing＝能跑但還沒裝好。"""
     supported = local_asr_supported()
-    py = asr_python() is not None
     if key_mode == "client":
         # 金鑰在使用者裝置：server 這邊一律可選，有沒有設定金鑰由頁面自己判斷
         out = [{"id": "soniox", "label": "Soniox（雲端，最即時）", "ok": True},
-               {"id": "azure", "label": "Azure 語音（雲端，備援）", "ok": True}]
+               {"id": "azure", "label": "Azure 語音（雲端，備援）", "ok": True},
+               # Gemini（#236）：即時轉錄由瀏覽器直接連 Live API；匯入檔案跟下面兩家一樣分段送出
+               {"id": "gemini", "label": CLIENT_FILE_ENGINES["gemini"], "ok": True}]
+        # 只能匯入檔案的雲端服務（#231）：瀏覽器分段送出，server 只切音檔
+        out += [{"id": eid, "label": label, "ok": True, "file_only": True} for eid, label in CLIENT_FILE_ENGINES.items() if eid != "gemini"]
     else:
         out = [{"id": "soniox", "label": "Soniox（雲端，最即時）", "ok": bool(api_key)}]
     for eid, info in LOCAL_ENGINES.items():
-        ok = supported and py and model_dir(eid, hub) is not None
+        ok = supported and asr_python(eid) is not None and model_dir(eid, hub) is not None
         out.append({"id": eid, "label": info["label"], "ok": ok, "reason": None if ok else "missing" if supported else "unsupported"})
     return out
 
 
-# ---- 匯入錄好的檔案（#90）：上傳到主機 → ffmpeg 轉成 m4a 放進暫存 → Soniox 非即時或本機 Whisper 轉錄 ----
+# ---- 匯入錄好的檔案（#90）：上傳到主機 → ffmpeg 轉成 m4a 放進暫存 → Soniox 非即時或本機 Cohere 轉錄 ----
 # 結果走跟現場錄音一樣的事件（asr_hub 的 session、/api/local/events），頁面照常定稿、送 AI 整理、存 Drive
 MAX_IMPORT_BYTES = 4 * 1024 * 1024 * 1024
 MAX_IMPORT_MS = 300 * 60 * 1000        # Soniox 非即時一個檔最長 300 分鐘；本機也用同一個上限
@@ -4414,6 +4453,12 @@ STT_PAUSE_MS = 1000                    # 字跟字之間停這麼久就當換句
 CLIENT_ASR_IDLE_S = 300                # 瀏覽器這麼久沒回報進度（頁面關了）就停止匯入、讓出位置
 CLIENT_MAX_TOKENS = 1000000            # 300 分鐘的中文大約十萬個 token，留很多餘裕
 CLIENT_STAGES = ("fetch_audio", "upload_stt", "queued", "transcribing", "send_result")
+# 只能匯入檔案、而且只在 client 模式（金鑰在使用者裝置）能用的雲端服務（#231）。
+# 這幾家一次能轉的長度有限（Gemini 開逐字時間 30 分鐘、Groq／OpenAI 25 MB），瀏覽器用 start_ms／dur_ms 一段一段拿
+CLIENT_FILE_ENGINES = {"gemini": "Gemini（雲端，即時或匯入）", "groq": "Groq Whisper（雲端，只能匯入檔案）",
+                       "openai": "OpenAI Whisper（雲端，只能匯入檔案）"}
+CLIENT_PART_MAX_MS = 30 * 60 * 1000   # 一段最長 30 分鐘（Gemini 開逐字時間的上限）
+CLIENT_PART_MIN_MS = 60 * 1000
 IMPORTS = {}                           # meeting_id → ImportJob；同時只准一個
 IMPORTS_LOCK = threading.Lock()
 
@@ -4538,12 +4583,12 @@ class ImportJob:
                 # 原檔沒寫長度：轉好的 m4a 一定有，用它算進度與檢查上限
                 self.duration_ms = probe_duration_ms(audio) or 0
                 self._check_length()
-            if self.engine == "soniox" and self.client:
+            if self.client:
                 self._client(audio)
             elif self.engine == "soniox":
                 self._soniox(audio)
             else:
-                self._whisper(audio)
+                self._local(audio)
         except ImportCancelled:
             # 本機辨識已經開始的話，已收到的部分辨識完才結束；其他情況直接結束
             self.session.end() if self.session.started else self.session.close()
@@ -4613,9 +4658,9 @@ class ImportJob:
                     pass
         return self.drafts.audio_parts(self.draft)[0][1]
 
-    def _whisper(self, audio):
+    def _local(self, audio):
         s = self.session
-        s.configure(self.model, "、".join(self.terms)[:MAX_TERMS_CHARS])
+        s.configure(self.model, "、".join(self.terms)[:MAX_TERMS_CHARS], engine=self.engine)
         self.proc = self._ffmpeg(["-i", str(audio), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1"])
         last = 0
         # 至少要比一段辨識的最長長度多：少於這個量 session 永遠等不到可以切的段落，兩邊互等
@@ -4746,6 +4791,28 @@ class ImportJob:
             self._check()
             self.session._emit({"type": "stt", "tokens": batch})
         self.session.close()
+
+    def cut_part(self, start_ms, dur_ms):
+        """client 模式（#231）：從轉好的 m4a 切出一段（不重新編碼），存成暫存檔回傳路徑；呼叫端用完要刪。"""
+        ffmpeg = media_tool("ffmpeg")
+        if not ffmpeg:
+            raise ImportFailed("這台主機沒有安裝 ffmpeg")
+        fd, out = tempfile.mkstemp(prefix="scribe-part-", suffix=".m4a")
+        os.close(fd)
+        try:
+            r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-ss", f"{start_ms / 1000:.3f}",
+                                "-i", str(self.audio), "-t", f"{dur_ms / 1000:.3f}", "-c", "copy", "-f", "mp4", out],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            ok = r.returncode == 0 and os.path.getsize(out) > 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if not ok:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+            raise ImportFailed("切音檔失敗")
+        return out
 
 
 def clean_client_tokens(raw):
@@ -5782,12 +5849,18 @@ class Handler(BaseHTTPRequestHandler):
             elif not self.api_key:
                 self._json(503, {"error": "這台沒有設定 Soniox 金鑰"})
                 return
+        elif isinstance(engine, str) and engine in CLIENT_FILE_ENGINES:
+            # Gemini、Groq、OpenAI（#231）：金鑰只在使用者裝置，主機沒有這幾家的金鑰
+            if load_asr_key_mode(self.config_file) != "client":
+                self._json(400, {"error": "這台主機的模式不能用這個辨識引擎"})
+                return
+            client = True
         elif isinstance(engine, str) and engine in LOCAL_ENGINES:
             if not local_asr_supported():
                 self._json(503, {"error": LOCAL_UNSUPPORTED})
                 return
             model = model_dir(engine, self.hf_hub)
-            if model is None or asr_python() is None and not ASR_WORKER.command:
+            if model is None or asr_python(engine) is None and not ASR_WORKER.command:
                 self._json(503, {"error": "這台主機還沒裝好這個本機引擎"})
                 return
         else:
@@ -5900,16 +5973,36 @@ class Handler(BaseHTTPRequestHandler):
         return job
 
     def _import_audio(self):
-        """client 模式：把轉好的 m4a 給瀏覽器，讓它自己送 Soniox（#114）。"""
-        job = self._client_job((parse_qs(urlsplit(self.path).query).get("meeting") or [""])[0])
+        """client 模式：把轉好的 m4a 給瀏覽器，讓它自己送 Soniox（#114）。
+        帶 start_ms 與 dur_ms 時只給那一段（#231，Gemini／Groq／OpenAI 一次能轉的長度有限）。"""
+        q = parse_qs(urlsplit(self.path).query)
+        job = self._client_job((q.get("meeting") or [""])[0])
         if job is None:
             return
         job.touch()
+        part = None
+        if "start_ms" in q or "dur_ms" in q:
+            start, dur = (q.get("start_ms") or [""])[0], (q.get("dur_ms") or [""])[0]
+            if not (start.isdigit() and dur.isdigit()) or not CLIENT_PART_MIN_MS <= int(dur) <= CLIENT_PART_MAX_MS \
+                    or int(start) >= max(job.duration_ms or 0, 1):
+                self._json(400, {"error": "音檔分段的範圍不對"})
+                return
+            try:
+                part = job.cut_part(int(start), int(dur))
+            except ImportFailed as e:
+                self._json(500, {"error": str(e)})
+                return
         try:
-            fh = open(job.audio, "rb")
+            fh = open(part or job.audio, "rb")
         except OSError:
             self._json(404, {"error": "找不到轉好的音檔"})
             return
+        finally:
+            if part:
+                try:
+                    os.unlink(part)   # 已經開著了：讀完就消失，不留在暫存
+                except OSError:
+                    pass
         with fh:
             size = os.fstat(fh.fileno()).st_size
             self.send_response(200)
@@ -5965,11 +6058,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, {"error": LOCAL_UNSUPPORTED})
             return
         model = model_dir(engine, self.hf_hub) if isinstance(engine, str) and engine in LOCAL_ENGINES else None
-        if model is None or asr_python() is None and not ASR_WORKER.command:
+        if model is None or asr_python(engine) is None and not ASR_WORKER.command:
             self._json(503, {"error": "這台主機還沒裝好這個本機引擎"})
             return
         terms = body.get("terms") if isinstance(body.get("terms"), list) else []
-        # Whisper 的提示詞只放名詞（放句子會被抄進逐字稿）
+        # 名詞照 worker 協定傳過去；Cohere 不吃提示詞，用不到
         prompt = "、".join(str(t).strip() for t in terms if str(t).strip())[:MAX_TERMS_CHARS]
         session = self.asr_hub.get(body["meeting"], create=True)
         if session is None:
@@ -5982,7 +6075,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= MAX_LIFETIME * 1000:
             self._json(400, {"error": "offset_ms 不合法"})
             return
-        session.configure(model, prompt, offset)
+        session.configure(model, prompt, offset, engine=engine)
         self._json(200, {"ok": True})
 
     def _local_audio(self):

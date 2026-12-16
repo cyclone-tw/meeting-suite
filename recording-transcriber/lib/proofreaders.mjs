@@ -1,7 +1,8 @@
 // 逐字校對可以交給不同的 coding agent（有能力的 coding agent 都可以做這個工作）。每個 agent 只負責回傳修正清單 JSON，
 // 驗證與套用都在程式裡（lib/subtitle-text.mjs applyEdits），所以換誰做規則都一樣。
 //
-// claude 是常駐程序多輪對話（lib/claude-stream.mjs）；其他 agent 每段跑一次 CLI，
+// claude 是常駐程序多輪對話（lib/claude-stream.mjs）；gemini 直接打 Gemini API（lib/gemini-chat.mjs，#223），沒有工具；
+// 其他 agent 每段跑一次 CLI，
 // 在空的暫存資料夾裡執行，system prompt 併在每段前面。限制：codex 唯讀 sandbox、cursor 問答模式、
 // grok plan 模式且關網路搜尋、pi 關掉全部工具。環境變數裡的 Soniox 金鑰不傳給任何 agent。
 //
@@ -13,6 +14,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { agentEnv, claudeBin, newUsage, openClaude } from "./claude-stream.mjs";
+import { geminiAvailable, openGemini } from "./gemini-chat.mjs";
+import { claudeApiAvailable, openClaudeApi } from "./claude-api.mjs";
 
 const bin = (name, envKey) => process.env[envKey] || name;
 
@@ -71,10 +74,12 @@ export const PRESETS = {
   pi: (prompt) => ({ cmd: bin("pi", "CYCLONE_PI_BIN"), args: ["-p", "--no-session", "--no-tools", prompt] }),
 };
 
-export const PROOFREADERS = ["claude", ...Object.keys(PRESETS)];
+export const PROOFREADERS = ["claude", "claude-api", "gemini", ...Object.keys(PRESETS)];
+// Ask AI 的網路搜尋：claude（CLI 的 WebSearch）與 claude-api（API 的 web_search）；查 wiki 只有 claude（#244）
+export const WEB_SEARCH_AGENTS = ["claude", "claude-api"];
 
 // 可能把內容送到中國大陸雲端語言模型的校對者。pi 的 jev-router 擴充會把 fast 層路由到
-// Z.ai（智譜 GLM），所以整個 pi 都算。claude（Anthropic）、codex（OpenAI）、cursor、
+// Z.ai（智譜 GLM），所以整個 pi 都算。claude（Anthropic）、gemini（Google）、codex（OpenAI）、cursor、
 // grok（xAI）不在清單內。日後新增 preset 若可能走中國大陸雲端模型，要加進這裡。
 export const MAY_USE_CHINA_CLOUD_LLM = ["pi"];
 
@@ -111,6 +116,8 @@ function oneShot(name, systemPrompt, { timeoutMs = 300_000 } = {}) {
 
 // 動工前先確認這個 agent 的程式找得到，免得音訊抽完才失敗
 export function proofreaderAvailable(name) {
+  if (name === "gemini") return geminiAvailable();   // 不是程式，是有沒有金鑰
+  if (name === "claude-api") return claudeApiAvailable();   // 同上：Anthropic 金鑰（#244）
   const cmd = name === "claude" ? null : PRESETS[name]?.("", os.tmpdir(), "").cmd;
   if (name === "claude") return fs.existsSync(claudeBin());
   if (!cmd) return false;
@@ -120,6 +127,8 @@ export function proofreaderAvailable(name) {
 
 export function openProofreader(name, systemPrompt, opts = {}) {
   if (name === "claude") return openClaude(systemPrompt, opts);
+  if (name === "gemini") { const { sources, model, command, ...rest } = opts; return openGemini(systemPrompt, rest); }   // Claude 專用的選項不帶
+  if (name === "claude-api") { const { model, command, ...rest } = opts; return openClaudeApi(systemPrompt, rest); }   // CLI 的模型與指令不帶；網路搜尋（sources.web）照帶
   if (!PRESETS[name]) throw new Error(`unknown proofreader: ${name}`);
   return oneShot(name, systemPrompt, opts);
 }

@@ -57,7 +57,7 @@ as_user mkdir -p "${HOME_DIR}/.config/meeting-scribe" "${HOME_DIR}/.local/share/
 as_user chmod 700 "${HOME_DIR}/.config/meeting-scribe" "${HOME_DIR}/.local/share/meeting-scribe" "${HOME_DIR}/.claude" "${HOME_DIR}/.codex"
 [ -e "${HOME_DIR}/.claude.json" ] || as_user sh -c "umask 077; : > '${HOME_DIR}/.claude.json'"
 
-# 設定檔不存在才建：Linux 沒有 Drive 掛載與本機 Whisper；AI 整理開 Codex 備援、同時最多 2 場
+# 設定檔不存在才建：Linux 沒有 Drive 掛載與本機辨識；AI 整理開 Codex 備援、同時最多 2 場
 CONFIG="${HOME_DIR}/.config/meeting-scribe/config.json"
 if [ ! -f "${CONFIG}" ]; then
   as_user sh -c "umask 077; printf '%s\n' '{\"agent_fallback\": \"codex\", \"max_concurrent_agents\": 2}' > '${CONFIG}'"

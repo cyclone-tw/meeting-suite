@@ -148,7 +148,7 @@ function runRemote(opts, source, jobId, localPackage, report) {
   report.remote = { host: opts.host, job_id: jobId };
   const ping = sshJson(opts.host, ["ping"]);
   report.remote.ping = ping;
-  if (!ping.mlx_whisper) throw new Error("ping failed: mlx_whisper missing on remote host");
+  if (!ping.cohere) throw new Error("ping failed: no local engine (Cohere) on remote host");
   if (source.kind === "icloud" && !ping.icloud_inbox) throw new Error("ping failed: remote iCloud inbox missing");
   const staleSetting = Number(process.env.CYCLONE_ICLOUD_STALE_HOURS);
   const staleHours = Number.isFinite(staleSetting) && staleSetting > 0 ? staleSetting : 6;
@@ -244,10 +244,10 @@ function finishRemote(opts, jobId, report) {
 
 function runLocal(opts, source, localPackage, report) {
   const input = source.url || source.file;
-  // Same job as the remote: iCloud inbox files stay on local MLX (no cloud
-  // engine), and a placeholder is fully downloaded before ASR starts.
+  // Same job as the remote: iCloud inbox files stay on the local engine (Cohere;
+  // no cloud), and a placeholder is fully downloaded before ASR starts.
   if (source.kind === "icloud") materializeLocal(source.file);
-  const engine = source.kind === "icloud" ? "mlx" : "auto";
+  const engine = source.kind === "icloud" ? "local" : "auto";
   const args = [CLI, input, "--engine", engine, "--out", localPackage, "--no-handoff"];
   if (opts.language) args.push("--language", opts.language);
   if (opts.keepMedia) args.push("--keep-media");

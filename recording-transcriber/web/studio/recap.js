@@ -34,7 +34,7 @@ function recapAllText() {
   const r = state.p?.recap, rf = window.RecapFiles;
   if (!r) return "";
   if (!rf?.summaryMarkdown) return [recapIntroText(r), r.full, r.short, recapTranscriptText()].join("\n\n");   // 沒有元件：至少把內容都給
-  return rf.summaryMarkdown({ header: rf.headerLines({ name: state.p.name }), intro: r.intro, chapters: r.chapters || [], full: r.full, short: r.short, transcript: recapTranscriptText() });
+  return rf.summaryMarkdown({ header: rf.headerLines({ name: state.p.title || state.p.name }), intro: r.intro, chapters: r.chapters || [], full: r.full, short: r.short, transcript: recapTranscriptText() });
 }
 
 // 在哪裡產生的（#83）：先在這台，失敗才由主機產生
@@ -71,7 +71,7 @@ const DRIVE_ROWS = ["recap", "mind", "ext"];
 function renderDrive() {
   const p = state.p || {}, d = p.drive, has = Boolean(p.recap) || Boolean((p.modules || []).length);
   const failed = !d?.pending && d?.error && (!d.saved || d.failed > d.saved);
-  const text = d?.pending ? _("正在存到 Drive…（Drive 卡住時最多等 30 秒，不影響其他操作）")
+  const text = d?.pending ? (d.api ? _("正在存到 Drive…（不影響其他操作）") : _("正在存到 Drive…（Drive 卡住時最多等 30 秒，不影響其他操作）"))
     : failed ? _("沒有存到 Drive：{err}", { err: d.error })
     : d?.folder ? (d.files?.length ? _("已存到{where}／{folder}（{files}）", { where: d.where || "Drive", folder: d.folder, files: d.files.join(_("、")) }) : _("已存到{where}／{folder}", { where: d.where || "Drive", folder: d.folder }))
     : _("還沒存到 Drive。");
@@ -86,14 +86,17 @@ function renderDrive() {
     $(`#driveNote_${r}`).textContent = text;
   }
 }
-// 背景存檔（#105）：存好之前每兩秒問一次專案，最多問一分半
-let drivePolling = "";
-async function pollDrive() {
+// 背景存檔（#105）：存好之前每兩秒問一次專案，預設最多問一分半；連影片一起存（#235）照主機給的時間等。
+// 已經在問的時候再叫一次只把期限往後延，不會被短的那次提早停掉
+let drivePolling = "", drivePollUntil = 0;
+async function pollDrive(ms = 90_000) {
   const id = state.id;
-  if (!state.p?.drive?.pending || drivePolling === id) return;
+  if (!state.p?.drive?.pending) return;
+  drivePollUntil = Math.max(drivePolling === id ? drivePollUntil : 0, Date.now() + ms);
+  if (drivePolling === id) return;
   drivePolling = id;
   try {
-    for (let i = 0; i < 45 && state.id === id; i += 1) {
+    while (Date.now() < drivePollUntil && state.id === id) {
       await new Promise((r) => setTimeout(r, 2000));
       const p = await api(`/api/projects/${id}`);
       if (state.id !== id) return;
@@ -105,13 +108,19 @@ async function pollDrive() {
     renderDrive();
   }
 }
-async function saveDrive() {
+async function saveDrive(opt = {}) {
   const id = state.id;
   driveBusy = true;
   renderDrive();
   try {
-    const r = await post(`/api/projects/${id}/drive`);
-    if (state.id === id) { state.p = { ...state.p, drive: r.drive }; toast(_("已存到 Drive。"), [], 3000); }
+    const r = await post(`/api/projects/${id}/drive`, opt);
+    if (state.id !== id) return;
+    state.p = { ...state.p, drive: r.drive };
+    if (r.drive?.pending) {   // 連影片一起存：在背景傳，存好這裡會更新
+      toast(_("正在把影片和字幕存到 Drive，要幾分鐘；可以繼續做別的事，存好會顯示在「存到 Drive」。"), [], 6000);
+      pollDrive(r.wait_ms || 20 * 60_000);
+    } else if (r.drive?.error) showAlert(_("沒有存到 Drive：{err}", { err: r.drive.error }));
+    else toast(_("已存到 Drive。"), [], 3000);
   } catch (e) {
     if (state.id === id) showAlert(e.message);
     try { const p = await api(`/api/projects/${id}`); if (state.id === id) state.p = { ...state.p, drive: p.drive }; } catch { /* 下次再說 */ }
@@ -281,3 +290,45 @@ function addMeetingIcons() {
   }
 }
 addMeetingIcons();
+
+// 「存到 Drive」視窗（#235）：經 drive-put 存時才有，選帳號、要不要連影片一起存
+function driveDlgWhere() {
+  const o = state.p?.drive_options, d = state.p?.drive;
+  if (!o) return;
+  const acct = $("#driveAcct").value, label = (o.accounts.find((a) => a.id === acct) || {}).label || "Drive";
+  const known = d?.api ? (d.account === acct ? d : d.folders?.[acct]) : null;
+  const same = Boolean(known?.folder_id) && (known.dest || o.dest) === o.dest;
+  const where = [label, o.dest, o.folder].join(" / ");
+  $("#driveDlgWhere").textContent = same && known.folder !== o.folder
+    ? _("會存到「{where}」，Drive 上原本的資料夾「{old}」會改成這個名稱。", { where, old: known.folder })
+    : _("會存到「{where}」。", { where });
+  $("#driveDlgOpen").hidden = !same;
+}
+function openDriveDlg() {
+  const o = state.p?.drive_options;
+  if (!o) return;
+  const d = state.p.drive;
+  $("#driveAcct").innerHTML = o.accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.label)}</option>`).join("");
+  $("#driveAcct").value = o.account;
+  driveDlgWhere();
+  $("#driveVideoRow").hidden = !o.video_bytes;
+  $("#driveVideo").checked = false;
+  $("#driveVideoText").textContent = _("連影片一起存（{size}，要花幾分鐘）", { size: fmtSize(o.video_bytes) });
+  const failed = d?.api && !d.pending && d.error && (!d.saved || d.failed > d.saved);
+  $("#driveDlgState").className = failed ? "hint warn-text" : "hint";
+  $("#driveDlgState").textContent = d?.pending ? _("正在存到 Drive…（不影響其他操作）")
+    : failed ? _("上次沒有存成功：{err}", { err: d.error })
+    : d?.api && d.saved ? (d.video_saved ? _("上次存：{date}（含影片）", { date: fmtDate(Date.parse(d.saved)) }) : _("上次存：{date}", { date: fmtDate(Date.parse(d.saved)) }))
+    : _("這支還沒存過。");
+  $("#driveDlgGo").disabled = Boolean(d?.pending) || driveBusy;
+  $("#driveDlg").showModal();
+}
+$("#driveSave").onclick = openDriveDlg;
+$("#driveAcct").onchange = driveDlgWhere;
+$("#driveDlgCancel").onclick = () => $("#driveDlg").close();
+$("#driveDlgOpen").onclick = async () => { try { await post(`/api/projects/${state.id}/reveal`, { what: "drive", account: $("#driveAcct").value }); } catch (e) { showAlert(e.message); } };
+$("#driveDlgGo").onclick = () => {
+  const opt = { account: $("#driveAcct").value, video: $("#driveVideo").checked };
+  $("#driveDlg").close();
+  saveDrive(opt);
+};

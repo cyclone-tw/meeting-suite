@@ -1,6 +1,6 @@
 // Synthetic tests: language detection, OpenCC
-// gating, engine fallback and media cleanup. Fake mlx_whisper / yt-dlp / trash
-// binaries keep the suite offline and away from the real Trash.
+// gating, engine fallback and media cleanup. A fake local Cohere (mlx-audio venv),
+// fake yt-dlp and fake trash keep the suite offline and away from the real Trash.
 //
 // Run: node --test tools/recording-transcriber/test/
 
@@ -31,29 +31,39 @@ function writeExecutable(file, body) {
   return file;
 }
 
-// Fake mlx_whisper: records its argv, reports FAKE_MLX_LANGUAGE (or the forced
-// --language) and emits FAKE_MLX_TEXT. FAKE_MLX_FAIL=1 exits non-zero;
-// FAKE_MLX_HANG_MARKER=<file> writes that file and then hangs until killed.
-function fakeMlx(dir) {
-  return writeExecutable(path.join(dir, "fake-mlx"), `#!/usr/bin/env node
+// Fake local Cohere (#225; MLX Whisper retired in #228): an mlx-audio venv whose
+// bin/python records its argv in cohere-args.txt and writes what
+// cohere-transcribe.py would. Cohere only passes PATH/HOME/TMPDIR/HF_* to the
+// child, so a test steers it with <root>/fake-cohere.json: { text, fail, hang }.
+const COHERE_TEXT = "今天的会议开始了。我们讨论个别化教育计划";
+function installFakeCohere(root) {
+  const venv = path.join(root, "cohere-venv"), hub = path.join(root, "hub");
+  const snap = path.join(hub, "models--CohereLabs--cohere-transcribe-2.0-nano", "snapshots", "abc");
+  fs.mkdirSync(snap, { recursive: true });
+  fs.writeFileSync(path.join(snap, "config.json"), "{}");
+  fs.mkdirSync(path.join(venv, "bin"), { recursive: true });
+  writeExecutable(path.join(venv, "bin", "python"), `#!/usr/bin/env node
 const fs = require("fs");
-const path = require("path");
 const args = process.argv.slice(2);
-fs.writeFileSync(process.env.FAKE_MLX_ARGS, JSON.stringify(args));
-if (process.env.FAKE_MLX_FAIL === "1") process.exit(3);
-if (process.env.FAKE_MLX_HANG_MARKER) {
-  fs.writeFileSync(process.env.FAKE_MLX_HANG_MARKER, "started");
-  setInterval(() => {}, 1000);
-  return;
-}
-const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ""; };
-const language = get("--language") || process.env.FAKE_MLX_LANGUAGE || "";
-const text = process.env.FAKE_MLX_TEXT || "hello world";
-fs.writeFileSync(
-  path.join(get("--output-dir"), get("--output-name") + ".json"),
-  JSON.stringify({ text, language, segments: [{ start: 0, end: 1.5, text }] }),
-);
+fs.writeFileSync(${JSON.stringify(path.join(root, "cohere-args.txt"))}, args.join("\\n") + "\\n");
+let c = {};
+try { c = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(root, "fake-cohere.json"))}, "utf8")); } catch {}
+if (c.fail) { console.error("cohere-transcribe: RuntimeError: boom"); process.exit(1); }
+if (c.hang) { fs.writeFileSync(c.hang, "started"); setInterval(() => {}, 1000); return; }
+const out = args[args.indexOf("--out") + 1];
+fs.writeFileSync(out, JSON.stringify({ segments: [{ start: 0, end: 4000, text: c.text || ${JSON.stringify(COHERE_TEXT)}, words: [] }] }));
 `);
+  return { CYCLONE_COHERE_VENV: venv, HF_HUB_CACHE: hub };
+}
+
+// What the fake Cohere does on the next run; returns no extra env.
+function cohereSays(ctx, control = {}) {
+  fs.writeFileSync(path.join(ctx.root, "fake-cohere.json"), JSON.stringify(control));
+  return {};
+}
+
+function cohereArgs(ctx) {
+  return fs.readFileSync(path.join(ctx.root, "cohere-args.txt"), "utf8").split("\n");
 }
 
 // Fake yt-dlp: metadata, --list-subs, audio download (FAKE_YT_AUDIO=fail|ok)
@@ -73,6 +83,7 @@ if (args.includes("--print")) {
     const file = out().replace("%(upload_date>%Y-%m-%d)s-%(title)s.%(ext)s", "2026-10-05-Synthetic.mp3");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.copyFileSync(process.env.FAKE_YT_MP3, file);
+    if (process.env.FAKE_YT_PART) fs.writeFileSync(file.replace(/\\.mp3$/, ".webm.part"), "synthetic-partial");
     process.exit(0);
   }
   if (process.env.FAKE_YT_AUDIO === "fail") { console.error("ERROR: unable to download video data: HTTP Error 403: Forbidden"); process.exit(1); }
@@ -94,12 +105,10 @@ function setup() {
   const root = makeTemp();
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
-  const argsFile = path.join(root, "mlx-args.json");
   const env = {
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,
-    TRANSCRIBE_MLX_COMMAND: fakeMlx(root),
-    FAKE_MLX_ARGS: argsFile,
+    ...installFakeCohere(root),
     // Keep the host's private Wiki vocabulary out of these runs (#755).
     CYCLONE_ASR_OWNER_HOME: root,
     // The wiki handoff goes to a temp "iCloud Drive", never this Mac's real one (#49).
@@ -108,9 +117,11 @@ function setup() {
   fs.mkdirSync(env.CYCLONE_ICLOUD_ROOT);
   delete env.TRANSCRIBE_LANGUAGE;
   fakeYtDlp(bin);
+  // Cohere converts the source to WAV with ffmpeg first, so the source is real (silent) audio.
   const source = path.join(root, "talk.m4a");
-  fs.writeFileSync(source, "synthetic-audio");
-  return { root, env, argsFile, source, out: path.join(root, "package"), toWiki: path.join(env.CYCLONE_ICLOUD_ROOT, "Inbox", "to-wiki") };
+  if (FFMPEG) spawnSync(FFMPEG, ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-c:a", "aac", source]);
+  else fs.writeFileSync(source, "synthetic-audio");
+  return { root, env, source, out: path.join(root, "package"), toWiki: path.join(env.CYCLONE_ICLOUD_ROOT, "Inbox", "to-wiki") };
 }
 
 function runCli(ctx, args, extraEnv = {}) {
@@ -121,8 +132,11 @@ function runCli(ctx, args, extraEnv = {}) {
   });
 }
 
-function mlxTranscript(ctx) {
-  const dir = path.join(ctx.out, "transcripts", "mlx-whisper-large-v3-mlx");
+const COHERE_DIR = path.join("transcripts", "cohere-cohere-transcribe-2.0-nano");
+const LOCAL = { skip: !FFMPEG };
+
+function localTranscript(ctx) {
+  const dir = path.join(ctx.out, COHERE_DIR);
   return JSON.parse(fs.readFileSync(path.join(dir, "transcript.json"), "utf8"));
 }
 
@@ -141,65 +155,54 @@ function receipt(ctx) {
   return JSON.parse(fs.readFileSync(path.join(ctx.out, "cleanup-receipt.json"), "utf8"));
 }
 
-test("auto language does not force Chinese and keeps English text", () => {
+test("explicit --language reaches Cohere and OpenCC leaves English alone", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], {
-    FAKE_MLX_LANGUAGE: "en",
-    FAKE_MLX_TEXT: "software 软件",
-  });
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere", "--language", "en"], cohereSays(ctx, { text: "software 软件" }));
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(!JSON.parse(fs.readFileSync(ctx.argsFile, "utf8")).includes("--language"));
-  const transcript = mlxTranscript(ctx);
+  const args = cohereArgs(ctx);
+  assert.equal(args[args.indexOf("--lang") + 1], "en");
+  const transcript = localTranscript(ctx);
   assert.equal(transcript.language, "en");
-  assert.equal(transcript.segments[0].text, "software 软件", "OpenCC must not run on English");
+  assert.match(transcript.segments[0].text, /软件/, "OpenCC must not run on English");
 });
 
-test("detected Chinese still gets OpenCC cn->twp", { skip: !OPENCC_INSTALLED }, () => {
+test("auto language: Chinese text still gets OpenCC cn->twp", { skip: !FFMPEG || !OPENCC_INSTALLED }, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], {
-    FAKE_MLX_LANGUAGE: "zh",
-    FAKE_MLX_TEXT: "软件",
-  });
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"], cohereSays(ctx, { text: "软件" }));
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(mlxTranscript(ctx).segments[0].text, "軟體");
-});
-
-test("explicit --language is passed to mlx_whisper", () => {
-  const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx", "--language", "en"]);
-  assert.equal(r.status, 0, r.stderr);
-  const args = JSON.parse(fs.readFileSync(ctx.argsFile, "utf8"));
-  assert.equal(args[args.indexOf("--language") + 1], "en");
+  const args = cohereArgs(ctx);
+  assert.equal(args[args.indexOf("--lang") + 1], "auto", "no --language means Cohere detects it");
+  assert.equal(localTranscript(ctx).segments[0].text, "軟體");
 });
 
 test("invalid --language is rejected before any output", () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx", "--language", "en;rm"]);
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere", "--language", "en;rm"]);
   assert.notEqual(r.status, 0);
   assert.equal(fs.existsSync(ctx.out), false);
 });
 
-test("candidates record host, tool fingerprint and ASR profile hash", () => {
+test("candidates record host, tool fingerprint and ASR profile hash", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"]);
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"]);
   assert.equal(r.status, 0, r.stderr);
   const runtime = manifest(ctx).transcription_candidates[0].runtime;
   assert.match(runtime.tool_fingerprint, /^[0-9a-f]{16}$/);
   assert.match(runtime.asr_profile_sha256, /^[0-9a-f]{16}$/);
   assert.ok(runtime.host);
-  assert.equal(manifest(ctx).transcription_candidates[0].condition_on_previous_text, false);
+  assert.equal("condition_on_previous_text" in manifest(ctx).transcription_candidates[0], false, "MLX Whisper setting is gone (#228)");
 });
 
-test("media copied for the run is deleted at the end; transcripts and pre-existing files stay", () => {
+test("media copied for the run is deleted at the end; transcripts and pre-existing files stay", LOCAL, () => {
   const ctx = setup();
   fs.mkdirSync(path.join(ctx.out, "source"), { recursive: true });
   fs.writeFileSync(path.join(ctx.out, "source", "someone-elses.mp3"), "keep me");
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"]);
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(path.join(ctx.out, "source", "original.m4a")), false);
   assert.equal(fs.existsSync(path.join(ctx.out, "source", "someone-elses.mp3")), true);
   assert.equal(fs.existsSync(ctx.source), true, "the caller's original is never touched");
-  assert.ok(fs.existsSync(path.join(ctx.out, "transcripts", "mlx-whisper-large-v3-mlx", "transcript.md")));
+  assert.ok(fs.existsSync(path.join(ctx.out, COHERE_DIR, "transcript.md")));
   const rec = receipt(ctx);
   assert.deepEqual(rec.deleted, ["source/original.m4a"]);
   assert.equal(rec.leftovers.length, 0);
@@ -208,30 +211,30 @@ test("media copied for the run is deleted at the end; transcripts and pre-existi
   assert.equal(summaryOf(r).cleanup.deleted, 1);
 });
 
-test("--keep-media keeps the media and says so", () => {
+test("--keep-media keeps the media and says so", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx", "--keep-media"]);
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere", "--keep-media"]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.existsSync(path.join(ctx.out, "source", "original.m4a")), true);
   assert.deepEqual(receipt(ctx).kept, ["source/original.m4a"]);
   assert.match(r.stderr, /--keep-media/);
 });
 
-test("a failed run still removes its media", () => {
+test("a failed run still removes its media", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], { FAKE_MLX_FAIL: "1" });
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"], cohereSays(ctx, { fail: true }));
   assert.notEqual(r.status, 0);
   assert.equal(fs.existsSync(path.join(ctx.out, "source", "original.m4a")), false);
   assert.deepEqual(receipt(ctx).deleted, ["source/original.m4a"]);
 });
 
-test("when hard delete fails the file goes to trash and the receipt says trashed", () => {
+test("when hard delete fails the file goes to trash and the receipt says trashed", LOCAL, () => {
   const ctx = setup();
   const fakeTrashDir = path.join(ctx.root, "fake-trash");
   fs.mkdirSync(fakeTrashDir);
   const fakeTrash = writeExecutable(path.join(ctx.root, "fake-trash-cmd"),
     `#!/bin/sh\nmv "$1" "${fakeTrashDir}/"\n`);
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], {
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"], {
     TRANSCRIPT_CLEANUP_TEST_FAIL_DELETE: "1",
     TRANSCRIPT_CLEANUP_TRASH_COMMAND: fakeTrash,
   });
@@ -241,13 +244,13 @@ test("when hard delete fails the file goes to trash and the receipt says trashed
   assert.match(r.stderr, /trashed 1 file.*still on disk/);
 });
 
-test("YouTube auto prefers MLX and falls back to original-language captions when the audio download fails", () => {
+test("YouTube auto prefers local Cohere and falls back to original-language captions when the audio download fails", () => {
   const ctx = setup();
   const r = runCli(ctx, ["https://www.youtube.com/watch?v=vid123"], { FAKE_YT_AUDIO: "fail" });
   assert.equal(r.status, 0, r.stderr);
   const summary = summaryOf(r);
   assert.equal(summary.engine, "captions");
-  assert.equal(summary.fallbacks[0].from, "mlx");
+  assert.equal(summary.fallbacks[0].from, "cohere");
   assert.match(summary.fallbacks[0].reason, /403/);
   assert.equal(manifest(ctx).engine_fallbacks.length, 1);
   const segments = JSON.parse(fs.readFileSync(
@@ -255,11 +258,11 @@ test("YouTube auto prefers MLX and falls back to original-language captions when
   assert.equal(segments[0].text, "software is great", "must pick en-orig, not the zh translation");
 });
 
-test("YouTube via MLX removes the downloaded audio and partial files", () => {
+test("YouTube via local Cohere removes the downloaded audio and partial files", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, ["https://www.youtube.com/watch?v=vid123"], { FAKE_MLX_LANGUAGE: "en" });
+  const r = runCli(ctx, ["https://www.youtube.com/watch?v=vid123"], { FAKE_YT_MP3: ctx.source, FAKE_YT_PART: "1" });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(summaryOf(r).engine, "mlx");
+  assert.equal(summaryOf(r).engine, "cohere");
   assert.deepEqual(fs.readdirSync(path.join(ctx.out, "source")), []);
   assert.equal(receipt(ctx).deleted.length, 2);
 });
@@ -277,18 +280,18 @@ test("unknown-language heuristic: Chinese (both scripts) yes, English/Japanese/K
 
 test("--language without a value is an error, not a silent auto", () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx", "--language"]);
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere", "--language"]);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /--language needs a value/);
   assert.equal(fs.existsSync(ctx.out), false);
 });
 
-test("without MLX, a caption 429 falls back to groq and the audio is materialized first", { skip: !FFMPEG }, () => {
+test("without a local engine, a caption 429 falls back to groq and the audio is materialized first", { skip: !FFMPEG }, () => {
   const ctx = setup();
   const mp3 = path.join(ctx.root, "tiny.mp3");
   spawnSync(FFMPEG, ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", mp3]);
   const r = runCli(ctx, ["https://www.youtube.com/watch?v=vid123", "--groq-dry-run"], {
-    TRANSCRIBE_MLX_COMMAND: path.join(ctx.root, "no-such-mlx"),
+    CYCLONE_COHERE_VENV: path.join(ctx.root, "no-cohere"),
     FAKE_YT_CAPTIONS: "fail",
     FAKE_YT_MP3: mp3,
     HOME: ctx.root,
@@ -326,34 +329,35 @@ test("Groq --vad leaves no scratch audio in the temp dir", { skip: !FFMPEG }, ()
   assert.deepEqual(receipt(ctx).deleted, ["source/original.mp3"]);
 });
 
-test("an interrupted run removes the engine scratch dir as well as the copied media", async () => {
+test("an interrupted run removes the engine scratch dir as well as the copied media", LOCAL, async () => {
   const ctx = setup();
   const tmp = path.join(ctx.root, "tmp");
   fs.mkdirSync(tmp);
-  const started = path.join(ctx.root, "mlx-started");
-  const child = spawn("node", [CLI, ctx.source, "--engine", "mlx", "--out", ctx.out], {
+  const started = path.join(ctx.root, "cohere-started");
+  cohereSays(ctx, { hang: started });
+  const child = spawn("node", [CLI, ctx.source, "--engine", "cohere", "--out", ctx.out], {
     cwd: ctx.root,
-    env: { ...ctx.env, TMPDIR: tmp, FAKE_MLX_HANG_MARKER: started },
+    env: { ...ctx.env, TMPDIR: tmp },
     detached: true,
     stdio: "ignore",
   });
   const exited = new Promise((resolve) => child.on("exit", resolve));
   await waitFor(() => fs.existsSync(started));
-  assert.equal(fs.readdirSync(tmp).length, 1, "the MLX engine holds one scratch dir while it runs");
+  assert.equal(fs.readdirSync(tmp).length, 1, "the local engine holds one scratch dir while it runs");
   process.kill(-child.pid, "SIGINT"); // Ctrl-C reaches the whole process group
   await exited;
   assert.deepEqual(fs.readdirSync(tmp), [], "the engine scratch dir must not outlive an interrupt");
   assert.equal(fs.existsSync(path.join(ctx.out, "source", "original.m4a")), false);
 });
 
-test("transcript then iCloud archive leaves no package, media or scratch files behind", () => {
+test("transcript then iCloud archive leaves no package, media or scratch files behind", LOCAL, () => {
   const ctx = setup();
   const tmp = path.join(ctx.root, "tmp");
   const icloud = path.join(ctx.root, "icloud");
   fs.mkdirSync(tmp);
   fs.mkdirSync(icloud);
   const env = { TMPDIR: tmp, CYCLONE_ICLOUD_ROOT: icloud };
-  const t = runCli(ctx, [ctx.source, "--engine", "mlx", "--keep-media"], env);
+  const t = runCli(ctx, [ctx.source, "--engine", "cohere", "--keep-media"], env);
   assert.equal(t.status, 0, t.stderr);
   assert.match(t.stderr, /\[cleanup\] --keep-media/);
   const dest = "Transcripts/archive/2026/10/2026-10-13--synthetic-talk--rec001";
@@ -372,14 +376,14 @@ test("transcript then iCloud archive leaves no package, media or scratch files b
     }
   };
   walk(path.join(icloud, dest));
-  assert.ok(archived.includes("transcripts/mlx-whisper-large-v3-mlx/transcript.md"), archived.join(", "));
+  assert.ok(archived.includes(`${COHERE_DIR}/transcript.md`), archived.join(", "));
   assert.deepEqual(archived.filter((rel) => !/\.(md|json|srt|vtt|txt)$/.test(rel)), [], "text results only");
 });
 
 // ---- wiki 交接單（#49）----
-test("a finished run writes one wiki handoff to iCloud to-wiki; --no-handoff skips it", () => {
+test("a finished run writes one wiki handoff to iCloud to-wiki; --no-handoff skips it", LOCAL, () => {
   const ctx = setup();
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], { FAKE_MLX_TEXT: "今天談 Claude Code" });
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"], cohereSays(ctx, { text: "今天談 Claude Code" }));
   assert.equal(r.status, 0, r.stderr);
   const summary = summaryOf(r);
   assert.equal(summary.handoff.ok, true, r.stderr);
@@ -389,24 +393,76 @@ test("a finished run writes one wiki handoff to iCloud to-wiki; --no-handoff ski
   const dir = path.join(ctx.toWiki, summary.handoff.name);
   const handoff = fs.readFileSync(path.join(dir, "handoff.md"), "utf8");
   assert.ok(handoff.includes(`- 來源：${ctx.source}`), handoff);
-  assert.match(handoff, /轉錄方式：mlx/);
+  assert.match(handoff, /轉錄方式：cohere/);
   assert.ok(handoff.includes(`轉錄包：${ctx.out}`), "points at the local package");
   assert.match(fs.readFileSync(path.join(dir, "transcript.md"), "utf8"), /\*\*\[00:00:00\]\*\* 今天談 Claude Code/);
 
   const again = setup();
-  const skipped = runCli(again, [again.source, "--engine", "mlx", "--no-handoff"]);
+  const skipped = runCli(again, [again.source, "--engine", "cohere", "--no-handoff"]);
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.deepEqual(summaryOf(skipped).handoff, { skipped: true });
   assert.equal(fs.existsSync(again.toWiki), false);
 });
 
-test("without iCloud Drive the transcript still succeeds and the missing handoff is reported", () => {
+test("without iCloud Drive the transcript still succeeds and the missing handoff is reported", LOCAL, () => {
   const ctx = setup();
   const missing = path.join(ctx.root, "no-icloud");
-  const r = runCli(ctx, [ctx.source, "--engine", "mlx"], { CYCLONE_ICLOUD_ROOT: missing });
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere"], { CYCLONE_ICLOUD_ROOT: missing });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(summaryOf(r).handoff.ok, false);
   assert.match(r.stderr, /\[handoff\] FAILED, no wiki handoff written: 找不到 iCloud Drive/);
   assert.equal(fs.existsSync(missing), false, "never creates a stand-in iCloud folder");
   assert.ok(fs.existsSync(path.join(ctx.out, "manifest.json")));
+});
+
+// --- local Cohere, the only local engine (#225; MLX Whisper retired in #228) ---
+
+test("#225 auto prefers local Cohere: sentence segments, Traditional Chinese, its own transcript dir", { skip: !FFMPEG }, () => {
+  const ctx = setup();
+  const r = runCli(ctx, [ctx.source]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(summaryOf(r).engine, "cohere");
+  const args = cohereArgs(ctx);
+  assert.equal(args[args.indexOf("--lang") + 1], "auto", "no --language means Cohere detects it");
+  assert.match(args[args.indexOf("--audio") + 1], /audio\.wav$/, "the model gets a 16 kHz WAV");
+  const dir = path.join(ctx.out, COHERE_DIR);
+  const t = JSON.parse(fs.readFileSync(path.join(dir, "transcript.json"), "utf8"));
+  assert.equal(t.segments.length, 2, "one ~35 s chunk becomes one segment per sentence");
+  assert.deepEqual([t.segments[0].start, t.segments[1].end], [0, 4]);
+  if (OPENCC_INSTALLED) assert.match(t.text, /會議/, "Simplified output goes through OpenCC");
+  const cand = manifest(ctx).transcription_candidates.at(-1);
+  assert.equal(cand.engine, "cohere-transcribe");
+  assert.equal(cand.cloud_api_used, false);
+  assert.match(fs.readFileSync(path.join(dir, "transcript.md"), "utf8"), /^# Local Cohere Transcription/);
+  assert.equal(fs.existsSync(path.join(ctx.root, "cohere-args.txt")), true);
+});
+
+test("#228 --engine local: a failing Cohere fails the run (no cloud, no MLX); no Cohere is a clear error", LOCAL, () => {
+  const ctx = setup();
+  const r = runCli(ctx, [ctx.source, "--engine", "local"], cohereSays(ctx, { fail: true }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /RuntimeError: boom/);
+  const none = setup();
+  const n = runCli(none, [none.source, "--engine", "local"], { CYCLONE_COHERE_VENV: path.join(none.root, "no-cohere") });
+  assert.notEqual(n.status, 0);
+  assert.match(n.stderr, /no local transcription engine/);
+});
+
+test("#228 --engine mlx is retired with a pointer to cohere; the old --condition-on-previous-text is ignored", LOCAL, () => {
+  const ctx = setup();
+  const r = runCli(ctx, [ctx.source, "--engine", "mlx"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--engine mlx \(local MLX Whisper\) was retired \(#228\); use --engine cohere or local/);
+  assert.equal(fs.existsSync(ctx.out), false, "rejected before any output");
+  const old = setup();
+  const o = runCli(old, [old.source, "--engine", "cohere", "--condition-on-previous-text", "true"]);
+  assert.equal(o.status, 0, o.stderr);
+});
+
+test("#225 explicit --engine cohere with a language the model lacks fails instead of guessing", { skip: !FFMPEG }, () => {
+  const ctx = setup();
+  const r = runCli(ctx, [ctx.source, "--engine", "cohere", "--language", "yue"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /does not support language yue/);
+  assert.equal(fs.existsSync(path.join(ctx.root, "cohere-args.txt")), false, "the model never ran");
 });

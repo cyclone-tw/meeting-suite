@@ -239,7 +239,8 @@ class DrivePageTest(unittest.TestCase):
     def test_csp_only_adds_the_drive_api(self):
         conn = self.csp_of(self.page)["connect-src"]
         google = [c for c in conn if "google" in c]
-        self.assertEqual(google, ["https://www.googleapis.com"], "只放 Drive API；授權是彈出視窗的跳轉，不經 fetch")
+        # Drive 只放 Drive API；授權是彈出視窗的跳轉，不經 fetch。另一個是 Gemini 轉錄（#231），跟 Drive 無關
+        self.assertEqual(google, ["https://www.googleapis.com", "https://generativelanguage.googleapis.com", "wss://generativelanguage.googleapis.com"])
         self.assertEqual(self.csp_of(self.page)["form-action"], ["'self'"])
 
     def test_google_endpoints_and_scope_are_fixed(self):

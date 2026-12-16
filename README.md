@@ -23,7 +23,7 @@
 | Soniox API 金鑰 | 雲端辨識（兩個工具的預設引擎） | 用 Soniox 時 |
 | ffmpeg-full | 把字幕燒進影片（需要 libass） | 燒字幕時 |
 | yt-dlp | 下載 YouTube 影片與字幕 | 用 YouTube 時 |
-| mlx-whisper（Apple 晶片） | 本機辨識，聲音不出這台 | 選用 |
+| 本機 Cohere（Apple 晶片，Python 3.13 與 mlx-audio） | 本機辨識，聲音不出這台、不花錢 | 選用 |
 | Tailscale | 讓手機、其他電腦連到會議 App | 選用 |
 
 ## 安裝
@@ -36,11 +36,17 @@ git clone https://github.com/cyclone-tw/meeting-suite.git ~/meeting-suite
 cd ~/meeting-suite/recording-transcriber && pnpm install --frozen-lockfile
 ```
 
-選用的本機辨識：
+選用的本機辨識（Cohere Transcribe 2.0 輕量版，Apache-2.0；mlx-audio 的版本鎖在 `config/cohere-requirements.txt`）：
 
 ```bash
-brew install pipx && pipx install mlx-whisper
+brew install python@3.13
+python3.13 -m venv ~/.local/venvs/mlx-audio
+~/.local/venvs/mlx-audio/bin/python -m pip install pip==26.2
+~/.local/venvs/mlx-audio/bin/pip install -r ~/meeting-suite/recording-transcriber/config/cohere-requirements.txt
+HF_HUB_DISABLE_TELEMETRY=1 ~/.local/venvs/mlx-audio/bin/hf download CohereLabs/cohere-transcribe-2.0-nano
 ```
+
+模型下載好之後，轉錄時不連網路。它不吃專有名詞清單、不分講者，支援 14 種語言（粵語不在內）。沒有 Apple 晶片的電腦可以用 `--engine whisper`（transformers.js 的 Whisper small，只用 CPU，較慢）。
 
 ## 金鑰與授權
 
@@ -58,7 +64,7 @@ brew install pipx && pipx install mlx-whisper
 
 ```bash
 cd ~/meeting-suite/recording-transcriber
-node scripts/transcript-job.mjs ping        # 一行 JSON：ffmpeg、ffmpeg_full、mlx_whisper、claude、yt_dlp 是否可用
+node scripts/transcript-job.mjs ping        # 一行 JSON：ffmpeg、ffmpeg_full、cohere、claude、yt_dlp 是否可用
 pnpm test
 cd ../meeting-scribe && python3 -m unittest discover -s tests
 ```
@@ -131,12 +137,12 @@ pnpm run studio:app           # 選用：做一個 ~/Applications/字幕工作�
 
 `account_suffix` 是 Google 帳號的結尾，用來在 `~/Library/CloudStorage` 裡找對的那個 Drive；`folder` 是那個 Drive 底下的資料夾（要先存在）。沒設就不存，畫面也不顯示 Drive 那一行。
 
-**轉錄 CLI：歸檔**：`pnpm run archive <轉錄包> --dest <路徑>` 把轉錄包複製到 Drive（或 iCloud Drive），逐檔比對大小與 sha256 後才刪本機那份；目的地在 `asr-profile.json` 的 `archive`（`drive_mount`、`drive_prefix`、`icloud_prefix`），格式見 [`asr-profile.example.json`](recording-transcriber/config/asr-profile.example.json)。
+**轉錄 CLI：歸檔**：`pnpm run archive <轉錄包> --dest <路徑>` 把轉錄包複製到 Drive（或 iCloud Drive），逐檔比對大小與 sha256 後才刪本機那份。複製到 Google Drive 桌面 App 的資料夾時不刪本機（App 可能還沒上傳完），確認雲端收到後再自己刪；目的地在 `asr-profile.json` 的 `archive`（`drive_mount`、`drive_prefix`、`icloud_prefix`），格式見 [`asr-profile.example.json`](recording-transcriber/config/asr-profile.example.json)。
 
 ### 指令
 
 ```bash
-pnpm run transcript -- "錄音或影片" --engine mlx       # 本機 Whisper 轉錄成逐字稿包（SRT、VTT、Markdown）
+pnpm run transcript -- "錄音或影片" --engine cohere    # 本機 Cohere 轉錄成逐字稿包（SRT、VTT、Markdown）
 pnpm run subtitle "影片.mp4" --burn                    # 一步上字幕並燒進影片
 pnpm run speakers "影片.mp4" ~/Downloads/craig-….zip --name 帳號=名字   # 用 Discord 分軌標講者
 ```
@@ -165,7 +171,7 @@ pnpm run speakers "影片.mp4" ~/Downloads/craig-….zip --name 帳號=名字   
 - 程式是 Cyclone 和 AI 程式助理一起完成的。
 - 資料與隱私：
   - 錄音、影片、逐字稿與會議暫存都放在你自己的電腦（或你自己部署的主機）；存到 Google Drive、iCloud、YouTube 都是你按下才做，存到你自己的帳號。
-  - 會送到雲端服務的步驟：Soniox（辨識，預設）、Microsoft Azure Speech（選用辨識）、Anthropic Claude（經 Claude Code 校對與整理；Codex 是選用備援）、Groq 與 Apify（選用）、Google（YouTube 上傳、Drive）。用本機 mlx-whisper 時聲音不出這台，但 AI 整理仍會把文字送到 Claude。
+  - 會送到雲端服務的步驟：Soniox（辨識，預設）、Microsoft Azure Speech（選用辨識）、Anthropic Claude（經 Claude Code 校對與整理；Codex 是選用備援）、Groq 與 Apify（選用）、Google（YouTube 上傳、Drive）。用本機 Cohere 時聲音不出這台，但 AI 整理仍會把文字送到 Claude。
   - 各服務如何處理資料以它們的條款為準；錄誰、存哪裡、送到哪個服務，由使用者自行判斷並負責。
 - 以現況提供，不保證支援、不保證正確；AI 產出的內容請自行核對。
 - 第三方套件、模型與服務各有自己的授權與條款，不在 MIT 範圍內，見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

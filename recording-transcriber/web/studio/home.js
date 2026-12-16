@@ -9,7 +9,7 @@ const home = { video: "", privacy: "public", proofreader: "claude", tools: null,
 
 function refreshStart() {
   const kept = trim.info ? cutOps.keptDuration(cutOps.keepSegments(trim.cuts, tDur())) : 0;
-  $("#startBtn").disabled = !(trim.info && !trim.info.project && kept > 0) || (home.sub.mode === "file" && !home.sub.file);
+  $("#startBtn").disabled = !(trim.info && !trimLocked() && kept > 0) || (home.sub.mode === "file" && !home.sub.file);
   const withPii = home.privacy !== "public";
   const blocked = (n) => withPii && (home.tools?.chinaCloudProofreaders || []).includes(n);
   if (blocked(home.proofreader)) home.proofreader = "claude";
@@ -39,12 +39,12 @@ async function loadTools() {
   try { h = await api("/api/tools"); } catch (e) { showAlert(_("讀不到這台電腦的工具設定：{msg}", { msg: e.message })); return; }
   toolsLoaded = true;
   home.tools = h.tools;
-  $("#proofSeg").innerHTML = Object.keys(h.tools.proofreaders).map((n) => `<button type="button" data-v="${n}" aria-pressed="false">${n === "claude" ? _("Claude（預設）") : esc(n)}</button>`).join("");
+  $("#proofSeg").innerHTML = Object.keys(h.tools.proofreaders).map((n) => `<button type="button" data-v="${n}" aria-pressed="false">${esc(agentLabel(n))}</button>`).join("");
   $("#ytGo").disabled = !h.tools.ytdlp || !youtubeUrl();
   $("#ytUrl").disabled = !h.tools.ytdlp;
   if (!h.tools.ytdlp) $("#ytHint").textContent = _("這台電腦沒有 yt-dlp，沒辦法下載網路影片；請 agent 協助安裝。");
   if (importKey) pollImport();
-  if (!h.tools.soniox) showAlert(_("這台電腦找不到 Soniox 金鑰，沒辦法辨識；請 agent 協助設定。"));
+  if (h.tools.asr && !h.tools.asr.ready) showAlert(_("這台電腦沒有 {v} 的金鑰，沒辦法辨識；請到「設定」的「轉錄服務」輸入金鑰。", { v: h.tools.asr.label }));
 }
 
 // ---- 從 YouTube 下載外語影片（#56）----
@@ -129,7 +129,7 @@ $("#startBtn").onclick = async () => {
   $("#startBtn").disabled = true;
   try {
     const own = home.sub.mode === "file", none = home.sub.mode === "none";
-    const r = await post("/api/open", { video: trim.info.video, privacy: none ? "public" : home.privacy, proofreader: home.proofreader, cuts: trim.cuts, lang: $("#langSel").value,
+    const r = await post("/api/open", { video: trim.info.video, privacy: none ? "public" : home.privacy, proofreader: home.proofreader, cuts: trim.cuts, lang: $("#langSel").value, ...(trim.info.plain ? { addSubtitles: true } : {}),
       ...(none ? { noSubtitles: true } : own ? { subtitles: home.sub.file } : { tracks: trkPayload() }) });
     if (r.reopened) toast(_("這支影片之前做過，直接打開上次的字幕。"));
     if (r.imported) toast(_("找到之前用指令做好的字幕，直接打開來改。"));
@@ -184,7 +184,7 @@ async function openManage(id) {
   manageInfo = p;
   manageId = id;
   $("#manageForget").hidden = !p.recent;   // 不在最近清單上的（資料夾裡的影片）沒有清單可移出
-  $("#manageTitle").textContent = _("整理「{name}」", { name: p.name });
+  $("#manageTitle").textContent = _("整理「{name}」", { name: p.title || p.name });
   const folder = `${p.name}-字幕`;   // 不翻：實際的資料夾名稱
   $("#manageSize").textContent = _("處理資料在「{folder}」資料夾，{size}：字幕、逐字時間、說明欄、剪輯與 AI 建議{out}。", { folder, size: (p.bytes || 0) < 1e6 ? _("不到 1 MB") : _("共 {size}", { size: fmtSize(p.bytes) }), out: p.outputs?.length ? _("，還有輸出的影片") : "" });
   $("#manageKeepRow").hidden = !p.outputs?.length;
@@ -197,6 +197,16 @@ async function openManage(id) {
   $("#manageOrig").checked = false;
   $("#manageOrigSize").textContent = p.original_bytes ? _("（{size}）", { size: fmtSize(p.original_bytes) }) : "";
   $("#manageCcWarn").hidden = !p.youtube?.needs_cc;
+  // 對應的 Discord 分軌（Craig zip，#235）：清掉後就用不到了，可以一起丟；預設不勾
+  $("#manageCraigRow").hidden = !p.craig;
+  $("#manageCraig").checked = false;
+  $("#manageCraigText").textContent = p.craig ? _("連 Discord 分軌「{file}」（{size}）一起丟垃圾桶", { file: p.craig.file, size: fmtSize(p.craig.bytes) }) : "";
+  // 清掉前先存 Drive（#235）：存不成就不清
+  $("#manageDrive").hidden = !p.drive;
+  $("#manageDrive").className = "hint";
+  $("#manageDrive").textContent = p.drive ? _("清掉前會先把字幕、逐字稿、總結等文字檔存到「{where}」，存成功才清。影片不會存上去。", { where: p.drive.where }) : "";
+  $("#manageSkipDrive").hidden = true;
+  $("#manageClear").textContent = p.drive ? _("存到 Drive 再清掉") : _("清掉處理資料");
   manageNote();
   $("#manageClear").disabled = Boolean(p.busy);
   $("#manageBusy").hidden = !p.busy;
@@ -216,17 +226,32 @@ $("#manageForget").onclick = async () => {
   forgetLast(manageId);
   if (state.id === manageId) showHome(); else renderLib();
 };
-$("#manageClear").onclick = async () => {
-  $("#manageClear").disabled = true;
+async function manageClear(skipDrive) {
+  const p = manageInfo, label = $("#manageClear").textContent;
+  $("#manageClear").disabled = $("#manageSkipDrive").disabled = true;
+  if (p?.drive && !skipDrive) $("#manageClear").textContent = _("正在存到 Drive…");
   try {
-    const p = manageInfo;
     const r = await post(`/api/projects/${manageId}/clear`, { keepOutputs: $("#manageKeep").checked, trashVideo: Boolean(p?.downloaded) && $("#manageVideo").checked,
-      trashOriginal: Boolean(p?.original_bytes) && $("#manageOrig").checked });
+      trashOriginal: Boolean(p?.original_bytes) && $("#manageOrig").checked, trashCraig: Boolean(p?.craig) && $("#manageCraig").checked, ...(skipDrive ? { skipDrive: true } : {}) });
     $("#manageDlg").close();
     forgetLast(manageId);
-    toast(_("已把「{name}」{extra}丟到垃圾桶{moved}。要救回來可以到垃圾桶「放回原處」。{fail}", { name: esc(r.trashed), extra: r.video_trashed ? _("和下載的影片") : r.original_trashed ? _("和原始錄影") : "", moved: r.moved.length ? _("，{list} 搬到原片旁邊", { list: esc(r.moved.join(_("、"))) }) : "", fail: r.original_failed ? _("原始錄影沒丟成，請到 Finder 自己丟。") : "" }), [], 8000);
+    const extra = [r.video_trashed && _("下載的影片"), r.original_trashed && _("原始錄影"), r.craig_trashed && _("Discord 分軌")].filter(Boolean);
+    const fail = [r.original_failed && _("原始錄影沒丟成，請到 Finder 自己丟。"), r.craig_failed && _("Discord 分軌沒丟成，請到 Finder 自己丟。")].filter(Boolean).join("");
+    toast(_("已把「{name}」{extra}丟到垃圾桶{moved}。要救回來可以到垃圾桶「放回原處」。{fail}", { name: esc(r.trashed), extra: extra.length ? _("和{list}", { list: extra.join(_("、")) }) : "", moved: r.moved.length ? _("，{list} 搬到原片旁邊", { list: esc(r.moved.join(_("、"))) }) : "", fail })
+      + (r.drive ? `<br>${esc(_("文字檔已存到「{where}／{folder}」。", { where: r.drive.where, folder: r.drive.folder }))}` : ""), [], 10000);
     if (state.id === manageId) showHome(); else renderLib();
-  } catch (err) { showAlert(err.message); } finally { $("#manageClear").disabled = false; }
-};
+  } catch (err) {
+    if (err.drive_failed) {   // 沒存到 Drive：不清，說原因，讓 Cyclone 決定要不要照清
+      $("#manageDrive").className = "hint warn-text";
+      $("#manageDrive").textContent = err.message;
+      $("#manageSkipDrive").hidden = false;
+    } else showAlert(err.message);
+  } finally {
+    $("#manageClear").disabled = $("#manageSkipDrive").disabled = false;
+    $("#manageClear").textContent = label;
+  }
+}
+$("#manageClear").onclick = () => manageClear(false);
+$("#manageSkipDrive").onclick = () => manageClear(true);
 $("#procHome").onclick = () => showHome();
 $("#addUrlClose").onclick = () => $("#addUrlDlg").close();

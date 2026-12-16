@@ -2,9 +2,9 @@
 // 一支影片的字幕流程，在跑的那台主機上執行（本機，或 --remote 時遠端 Mac 的 job）：
 //
 //   node scripts/subtitle-run.mjs <video> --out <dir> [--privacy public|sensitive|student-private]
-//     [--engine soniox|whisper] [--proofreader claude|codex|cursor|grok|pi] [--burn] [--size small|medium|large] [--terms 詞1,詞2]
+//     [--engine soniox|gemini|groq|openai|cohere] [--proofreader claude|claude-api|gemini|codex|cursor|grok|pi] [--burn] [--size small|medium|large] [--terms 詞1,詞2]
 //
-// 抽音訊 → 辨識（Soniox 檔案轉錄，取回即刪；或本機 Whisper large-v3）→ 簡轉繁 →
+// 抽音訊 → 辨識（Soniox 檔案轉錄，取回即刪；或本機 Cohere nano）→ 簡轉繁 →
 // 逐字校對（只修錯字，不潤飾）→ SRT → YouTube 說明欄 →（--burn）燒字幕影片。
 // 輸出：subtitles.srt、youtube-description.md、edits.json、report.json、<名稱>-字幕.mp4。
 // 暫存的音訊與辨識原檔做完就刪；最後一行印出 report 的 JSON。
@@ -13,19 +13,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildCues, charsFromSoniox, charsFromWhisper, cueOptsFor, fullWidthPunct, realign, realignBySegment, textOf, tidyZhText, toSrt } from "../lib/subtitle-text.mjs";
+import { buildCues, charsFromSoniox, cueOptsFor, fullWidthPunct, realign, realignBySegment, textOf, tidyZhText, toSrt } from "../lib/subtitle-text.mjs";
 import { asrTerms, describe, verbatimFix } from "../lib/subtitle-ai.mjs";
 import { correctionsSummary, syncCorrections } from "../lib/corrections-sync.mjs";
-import { resolveSonioxKey, transcribeFile, SONIOX_ASYNC_USD_PER_HOUR } from "../lib/soniox-async.mjs";
-import { loadAsrProfile, profileVocabulary, sharedVocabulary } from "../lib/asr-profile.mjs";
+import { resolveSonioxKey, transcribeFile } from "../lib/soniox-async.mjs";
+import { costOf, loadAsrPrices } from "../lib/asr-prices.mjs";
+import { PROVIDERS, resolveKey, transcribeCloud } from "../lib/asr-providers.mjs";
+import { profileVocabulary, sharedVocabulary } from "../lib/asr-profile.mjs";
 import { newUsage } from "../lib/claude-stream.mjs";
 import { checkProofreader, proofreaderAvailable } from "../lib/proofreaders.mjs";
+import { charsFromCohere, cohereAvailable, transcribeCohere } from "../lib/cohere-local.mjs";
 import { charsToSource, keptDuration } from "../lib/cuts.mjs";
 import { boxAss, DEFAULT_STYLE, displayText, SUBTITLE_STYLES } from "../lib/subtitle-box.mjs";
 import { measureAdvances } from "../lib/text-measure.mjs";
 
 const VALID_PRIVACY = new Set(["public", "sensitive", "student-private"]);
-const VALID_ENGINE = new Set(["soniox", "whisper"]);
+// 雲端：soniox 與服務表的 gemini、groq、openai（#205）；本機：cohere（#225）。本機 MLX Whisper 已退役（#228）
+const VALID_ENGINE = new Set(["soniox", "gemini", "groq", "openai", "cohere"]);
+const LOCAL_ENGINE = new Set(["cohere"]);
+const CLOUD_OTHER = new Set(["gemini", "groq", "openai"]);
 // 燒錄字幕的字級（libass 以影片高 288 為基準；Subtitle Studio 預覽用同一組比例）
 export const SUBTITLE_SIZES = { small: 16, medium: 20, large: 24 };
 
@@ -48,9 +54,9 @@ export function parseArgs(argv) {
     else if (!o.video) o.video = x;
     else throw new Error("only one video is allowed");
   }
-  if (!o.video || !o.out) throw new Error("usage: subtitle-run.mjs <video> --out <dir> [--privacy <class>] [--engine soniox|whisper] [--burn]");
+  if (!o.video || !o.out) throw new Error("usage: subtitle-run.mjs <video> --out <dir> [--privacy <class>] [--engine soniox|gemini|groq|openai|cohere] [--burn]");
   if (!VALID_PRIVACY.has(o.privacy)) throw new Error("--privacy must be public, sensitive or student-private");
-  if (!VALID_ENGINE.has(o.engine)) throw new Error("--engine must be soniox or whisper");
+  if (!VALID_ENGINE.has(o.engine)) throw new Error(o.engine === "whisper" ? "--engine whisper (local MLX Whisper) was retired (#228); use cohere" : "--engine must be soniox, gemini, groq, openai or cohere");
   if (!Object.hasOwn(SUBTITLE_SIZES, o.size)) throw new Error("--size must be small, medium or large");
   if (!SUBTITLE_STYLES.includes(o.style)) throw new Error("--style must be box or outline");
   checkProofreader(o.proofreader, o.privacy);
@@ -64,12 +70,6 @@ export function ffmpegFull(env = process.env) {
     if (r.status === 0 && / subtitles /.test(r.stdout)) return bin;
   }
   return "";
-}
-
-function run(bin, args, what) {
-  const r = spawnSync(bin, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error(`${what} failed: ${String(r.stderr || r.error?.message || "").trim().split("\n").pop()}`);
-  return r;
 }
 
 export async function taiwanConverter() {
@@ -119,8 +119,10 @@ const timer = () => { const t = Date.now(); return () => Math.round((Date.now() 
 // 跑之前先確認這台主機有需要的東西；在建任何資料夾之前做，失敗不留空資料夾（#830）。
 export function preflight(o) {
   checkProofreader(o.proofreader, o.privacy);
-  if (!proofreaderAvailable(o.proofreader)) throw new Error(`${o.proofreader} is not installed on this host`);
+  if (!proofreaderAvailable(o.proofreader)) throw new Error(o.proofreader === "gemini" ? "no Gemini API key on this host" : o.proofreader === "claude-api" ? "no Anthropic API key on this host" : `${o.proofreader} is not installed on this host`);
   if (o.engine === "soniox" && !resolveSonioxKey()) throw new Error("no Soniox API key on this host");
+  if (CLOUD_OTHER.has(o.engine) && !resolveKey(o.engine)) throw new Error(`no ${PROVIDERS[o.engine].label} API key on this host`);
+  if (o.engine === "cohere" && !cohereAvailable()) throw new Error("local Cohere is not installed on this host (docs/setup.md)");
   if (o.burn && !ffmpegFull()) throw new Error("--burn needs an ffmpeg with libass (brew install ffmpeg-full)");
 }
 
@@ -172,9 +174,11 @@ async function prepareInner(o, { work, onStep, signal, report }) {
     chars = cached.chars;
     report.asr_cached = true;
     if (cached.soniox) report.soniox = { ...cached.soniox, cost_usd: 0, reused: true };
+    if (cached.cloud) report.cloud = { ...cached.cloud, cost_usd: 0, reused: true };
+    if (LOCAL_ENGINE.has(o.engine)) report.local_asr = true;
   } else {
     chars = await recognise(o, { video, work, trimmed, corrections, report, onStep, signal });
-    if (chars.length) writeAsrCache(o.asrCache, cacheKey, keep, chars, report.soniox);   // 空的不存，重試才會重新辨識
+    if (chars.length) writeAsrCache(o.asrCache, cacheKey, keep, chars, report.soniox, report.cloud);   // 空的不存，重試才會重新辨識
   }
   if (trimmed) report.kept_ms = keptDuration(o.keep);
   if (!chars.length) throw Object.assign(new Error("no speech recognised"), { report });
@@ -211,16 +215,16 @@ function readAsrCache(file, key, keep) {
     if (c.key !== key || !Array.isArray(c.chars) || !covered(keep, c.keep || null)) return null;
     let chars = c.chars.map(([ch, s, e, spk]) => ({ c: ch, s, e, spk: spk ?? null }));
     if (keep) chars = chars.filter((x) => inside(Math.round((x.s + x.e) / 2), keep));
-    return { chars, soniox: c.soniox || null };
+    return { chars, soniox: c.soniox || null, cloud: c.cloud || null };
   } catch { return null; }
 }
 
 // 存不了（磁碟滿、沒權限）就算了：不能因為快取把已經付費的辨識結果丟掉
-function writeAsrCache(file, key, keep, chars, soniox) {
+function writeAsrCache(file, key, keep, chars, soniox, cloud = null) {
   if (!file) return;
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify({ key, keep, soniox, chars: chars.map((x) => [x.c, x.s, x.e, x.spk ?? null]) }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ key, keep, soniox, ...(cloud ? { cloud } : {}), chars: chars.map((x) => [x.c, x.s, x.e, x.spk ?? null]) }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
@@ -233,19 +237,24 @@ async function recognise(o, { video, work, trimmed, corrections, report, onStep,
   let t = timer();
   onStep("extract");
   // 送 Soniox 的用 Opus 32 kbps（#121）：語音用的格式，大小約 mp3 64k 的一半，網路上傳慢時差很多
-  // （42 分鐘約 9 MB；實測同一分鐘兩種格式的辨識幾乎一樣）。本機 Whisper 照舊用 mp3
-  const opus = o.engine !== "whisper";
-  const audio = path.join(work, opus ? "audio.ogg" : "audio.mp3");
+  // （42 分鐘約 9 MB；實測同一分鐘兩種格式的辨識幾乎一樣）。本機 Cohere 用 WAV（mlx-audio 直接讀，不經 ffmpeg）
+  const fmt = o.engine === "cohere" ? "wav" : "ogg";
+  const audio = path.join(work, `audio.${fmt}`);
   const select = trimmed ? ["-filter_complex", keepFilter(o.keep, { video: false }), "-map", "[aout]"] : ["-vn"];
-  const codec = opus ? ["-c:a", "libopus", "-b:a", "32k", "-application", "voip"] : ["-c:a", "libmp3lame", "-b:a", "64k"];
+  const codec = { ogg: ["-c:a", "libopus", "-b:a", "32k", "-application", "voip"], wav: ["-c:a", "pcm_s16le"] }[fmt];
   // 非同步跑（#67）：長片抽音要幾十秒，同步跑會卡住整個工作室，也停不下來
   await runFfmpeg("ffmpeg", ["-v", "error", "-y", "-i", video, ...select, "-ac", "1", "-ar", "16000", ...codec, audio], { cwd: work, signal, what: "audio extraction" });
   checkStop(signal);
   report.steps.extract_s = t();
-  const terms = asrTerms(corrections, [...(o.terms || []), ...sharedVocabulary().terms]);   // 正本的專有名詞排在錯字表前面（Whisper 只吃前 30 個）
+  const terms = asrTerms(corrections, [...(o.terms || []), ...sharedVocabulary().terms]);   // 正本的專有名詞排在錯字表前面（雲端服務的提示詞有長度上限）
 
   t = timer();
   onStep("asr");
+  // 價格表（#238）：畫面換算台幣也用它的匯率；讀不到正本時標 fallback
+  const prices = loadAsrPrices();
+  report.usd_twd = prices.usd_twd;
+  if (prices.source === "fallback") report.prices = "fallback";
+  if (LOCAL_ENGINE.has(o.engine)) report.local_asr = true;   // 本機辨識不另計費
   let chars;
   if (o.engine === "soniox") {
     const key = resolveSonioxKey();
@@ -264,14 +273,34 @@ async function recognise(o, { video, work, trimmed, corrections, report, onStep,
       throw e;
     }
     chars = charsFromSoniox(r.tokens);
-    report.soniox = { audio_ms: r.audio_ms, cost_usd: r.resumed ? 0 : Math.round((r.audio_ms / 3600000) * SONIOX_ASYNC_USD_PER_HOUR * 10000) / 10000, cloud_copies_deleted: r.deleted, ...(r.resumed ? { resumed: true } : {}) };
+    // 費用照價格表（meeting-scribe 的 web/shared/asr-prices.js，#238）；接回之前已付費的轉錄不再算
+    const c = costOf(prices, "soniox", "file", r.audio_ms);
+    report.soniox = { audio_ms: r.audio_ms, cost_usd: r.resumed ? 0 : c.cost_usd, basis: c.basis, cloud_copies_deleted: r.deleted, ...(r.resumed ? { resumed: true } : {}) };
     // 已經付費拿到的結果不丟：刪不掉的雲端副本記在 leftovers，下次辨識前補刪
     if (!r.deleted.file || !r.deleted.transcription) console.error("[cleanup] Soniox copies not deleted yet; they will be retried on the next recognition");
+  } else if (CLOUD_OTHER.has(o.engine)) {
+    // Gemini、Groq、OpenAI（#205）：超過 25 分鐘就切段送，時間加回起點；上傳到 Gemini 的檔案轉完就刪
+    const key = resolveKey(o.engine);
+    if (!key) throw new Error(`no ${PROVIDERS[o.engine].label} API key on this host`);
+    let r;
+    try {
+      r = await transcribeCloud(o.engine, audio, { key, terms, lang: o.lang || "zh", signal, prices });
+    } catch (e) {
+      e.report = report;
+      throw e;
+    }
+    chars = charsFromSoniox(r.words.map((w) => ({ text: w.text, start_ms: w.start, end_ms: w.end, speaker: w.speaker })));
+    if (o.engine !== "gemini") chars = realignBySegment(chars, fullWidthPunct);   // Whisper 常在中文後面用半形標點
+    report.cloud = { engine: o.engine, label: PROVIDERS[o.engine].label, audio_ms: r.audio_ms, cost_usd: r.cost_usd, basis: r.basis };
   } else {
-    const model = loadAsrProfile().profile.mlx_model || "mlx-community/whisper-large-v3-mlx";
-    run("mlx_whisper", [audio, "--model", model, "--language", "zh", "--word-timestamps", "True", "--condition-on-previous-text", "False",
-      "--initial-prompt", terms.slice(0, 30).join("、"), "--output-format", "json", "--output-dir", work], "mlx_whisper");
-    chars = charsFromWhisper(JSON.parse(fs.readFileSync(path.join(work, "audio.json"), "utf8")));
+    // 本機 Cohere（#225）：不吃專有名詞清單；輸出是簡體、半形標點，後面的簡轉繁與這裡的全形化會處理
+    const lang = o.lang || "zh";
+    try {
+      chars = charsFromCohere(await transcribeCohere(audio, { lang, signal }), lang);
+    } catch (e) {
+      e.report = report;
+      throw e;
+    }
     chars = realignBySegment(chars, fullWidthPunct);
   }
   fs.rmSync(audio, { force: true });

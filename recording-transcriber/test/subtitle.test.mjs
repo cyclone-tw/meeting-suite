@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { applyEdits, buildCues, charsFromSoniox, charsFromWhisper, chunkText, diffOps, fullWidthPunct, isPureDeletion, realign, realignBySegment, textOf, toSrt } from "../lib/subtitle-text.mjs";
+import { applyEdits, buildCues, charsFromSoniox, chunkText, diffOps, fullWidthPunct, isPureDeletion, realign, realignBySegment, textOf, toSrt } from "../lib/subtitle-text.mjs";
 import { asrTerms, cleanSuggestion, descriptionText, loadCorrections, snapChapters, verbatimFix } from "../lib/subtitle-ai.mjs";
 import { transcribeFile } from "../lib/soniox-async.mjs";
 import { addResultUsage, agentEnv, newUsage, openClaude } from "../lib/claude-stream.mjs";
@@ -174,12 +174,6 @@ test("realign keeps each character's time and gives replaced characters the old 
   const r = realign(chars, "今天只有");
   assert.equal(textOf(r), "今天只有");
   assert.deepEqual(r.map((x) => x.s), [0, 200, 400, 600]);
-});
-
-test("whisper words become characters with millisecond times", () => {
-  const chars = charsFromWhisper({ segments: [{ words: [{ word: "好,", start: 1, end: 1.5 }] }] });
-  assert.equal(fullWidthPunct(textOf(chars)), "好，");
-  assert.equal(chars[0].s, 1000);
 });
 
 test("edits that only delete Chinese words are rejected; real fixes apply once", () => {
@@ -442,7 +436,8 @@ test("a missing Claude binary is reported, not a crash", async () => {
 });
 
 test("agents never inherit any ASR or download credential (#163)", () => {
-  const creds = { SONIOX_API_KEY: "a", CYCLONE_SONIOX_KEY_FILE: "/k", GROQ_API_KEY: "b", APIFY_TOKEN: "c", GROQ_CONFIG_JSON: "/g.json", APIFY_CONFIG_JSON: "/a.json" };
+  const creds = { SONIOX_API_KEY: "a", CYCLONE_SONIOX_KEY_FILE: "/k", GROQ_API_KEY: "b", APIFY_TOKEN: "c", GROQ_CONFIG_JSON: "/g.json", APIFY_CONFIG_JSON: "/a.json",
+    GEMINI_API_KEY: "d", OPENAI_API_KEY: "e" };   // 轉錄服務表（#205）
   assert.deepEqual(agentEnv({ PATH: "/bin", HOME: "/h", ...creds }), { PATH: "/bin", HOME: "/h" });
 });
 
@@ -470,7 +465,9 @@ test("CLI --privacy defaults to public and the job defaults to running locally",
   assert.equal(cliArgs(["v.mp4", "--privacy", "public", "--remote", "--host", "studio-mac"]).remote, true);
   assert.throws(() => cliArgs(["v.mp4", "--privacy", "public", "--remote"]), /--remote needs a host/, "沒設定遠端主機就不能 --remote");
   assert.throws(() => cliArgs(["v.mp4", "--privacy", "public", "--host", "bad host"]), /invalid host/);
-  assert.throws(() => runArgs(["v.mp4", "--out", "o", "--privacy", "public", "--engine", "groq"]), /--engine/);
+  assert.throws(() => runArgs(["v.mp4", "--out", "o", "--privacy", "public", "--engine", "nope"]), /--engine/);
+  // 服務表的三家（#205）是合法的引擎
+  for (const e of ["gemini", "groq", "openai"]) assert.equal(runArgs(["v.mp4", "--out", "o", "--engine", e]).engine, e);
   const home = os.homedir();
   assert.equal(inCloudFolder(path.join(home, "Library", "Mobile Documents", "x.mp4")), true);
   assert.equal(inCloudFolder(path.join(home, "Library", "CloudStorage", "GoogleDrive-a", "x.mp4")), true);
@@ -478,16 +475,16 @@ test("CLI --privacy defaults to public and the job defaults to running locally",
 });
 
 test("content marked as personal data never goes to a proofreader that may use a mainland-China cloud model", () => {
-  assert.deepEqual(PROOFREADERS, ["claude", "codex", "cursor", "grok", "pi"]);
+  assert.deepEqual(PROOFREADERS, ["claude", "claude-api", "gemini", "codex", "cursor", "grok", "pi"]);
   assert.deepEqual(MAY_USE_CHINA_CLOUD_LLM, ["pi"]);
   for (const name of PROOFREADERS) assert.doesNotThrow(() => checkProofreader(name, "public"));
-  for (const name of ["claude", "codex", "cursor", "grok"]) {
+  for (const name of ["claude", "claude-api", "gemini", "codex", "cursor", "grok"]) {
     assert.doesNotThrow(() => checkProofreader(name, "student-private"), name);
     assert.doesNotThrow(() => checkProofreader(name, "sensitive"), name);
   }
   assert.throws(() => checkProofreader("pi", "student-private"), /mainland-China cloud language model.*use another proofreader/);
   assert.throws(() => checkProofreader("pi", "sensitive"), /mainland-China/);
-  assert.throws(() => checkProofreader("gemini", "public"), /must be one of/);
+  assert.throws(() => checkProofreader("gemma", "public"), /must be one of/);
   assert.throws(() => cliArgs(["v.mp4", "--privacy", "student-private", "--proofreader", "pi"]), /mainland-China/);
   assert.equal(cliArgs(["v.mp4", "--privacy", "student-private", "--proofreader", "grok"]).proofreader, "grok");
   assert.equal(cliArgs(["v.mp4", "--privacy", "public", "--proofreader", "codex"]).proofreader, "codex");
@@ -938,4 +935,9 @@ test("asking whether codex is available never lists its features, and a failing 
     if (prev === undefined) delete process.env.CYCLONE_CODEX_BIN; else process.env.CYCLONE_CODEX_BIN = prev;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("half-width punctuation after Chinese becomes full-width; English punctuation stays", () => {
+  assert.equal(fullWidthPunct("好,真的?對!OK, yes?"), "好，真的？對！OK, yes?");
+  assert.equal(fullWidthPunct("好,").length, 2, "長度不變，逐字時間不受影響");
 });

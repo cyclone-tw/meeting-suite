@@ -13,6 +13,8 @@ const tl = makeTimeline($("#tl"), {
   pickCut: (i) => { trim.picked = i; trim.selIn = trim.selOut = null; renderTrim(); },
 });
 const pNow = () => pvideo.currentTime * 1000;
+// 做過字幕的影片在這一頁只能看；不要字幕的專案可以從這裡改成上字幕（#240）
+const trimLocked = () => Boolean(trim.info?.project && !trim.info.plain);
 const tDur = () => trim.info?.duration_ms || (pvideo.duration || 0) * 1000;
 const fmtLen = (ms) => { const s = Math.round(ms / 1000); return s >= 3600 ? _("{h} 小時 {m} 分", { h: Math.floor(s / 3600), m: Math.floor(s / 60) % 60 }) : s >= 60 ? _("{m} 分 {s} 秒", { m: Math.floor(s / 60), s: s % 60 }) : _("{s} 秒", { s }); };
 
@@ -34,7 +36,7 @@ async function openTrim(videoPath) {
   if ($("#toast").textContent.includes(_("正在下載到這台電腦"))) $("#toast").hidden = true;
   leaveTrim();
   trim.ac = new AbortController();
-  Object.assign(trim, { info, cuts: [], undo: [], selIn: null, selOut: null, picked: -1 });
+  Object.assign(trim, { info, cuts: info.cuts || [], undo: [], selIn: null, selOut: null, picked: -1 });
   setView("trim");
   setStep(2);
   $("#projName").textContent = info.name;
@@ -43,12 +45,14 @@ async function openTrim(videoPath) {
   $("#langHint").hidden = true;
   trkShow(info.craig);   // 下載資料夾裡錄音時間對得上的 Discord 分軌（#129）
   subShow(info.subtitles);   // 影片旁邊同名的字幕檔（#148）
+  $("#subNone").hidden = Boolean(info.plain);   // 已經是「不要字幕」的：這裡只選要怎麼上
   $("#tMeta").textContent = `${fmtLen(info.duration_ms)} · ${fmtSize(info.size)}${info.playable ? "" : " · " + _("這種格式要先轉成瀏覽器能播的版本，第一次打開會慢一點")}`;
   // 已經做過字幕的影片：這裡只能看；要剪輯到專案的編輯頁剪（#5）
   $("#tExisting").hidden = !info.project;
-  $("#tExistingText").textContent = { failed: _("這支影片上次處理到一半失敗了，打開後按「重試」。"), cancelled: _("這支影片上次處理到一半停止了，打開後按「重新開始」。"), processing: _("這支影片正在處理中。") }[info.project_status] || _("這支影片之前做過字幕，不用重新辨識。");
-  $("#tStartBox").hidden = !!info.project;
-  for (const id of ["#cutTools", "#trimKeys", "#tlHint"]) $(id).hidden = !!info.project;
+  $("#tOpenExisting").textContent = info.plain ? _("不上字幕，回到編輯頁") : _("打開上次的專案");
+  $("#tExistingText").textContent = info.plain ? _("這支之前選了「不要字幕」。在下面選好設定就能開始上字幕；標題、筆記和你打的說明欄都會留著。") : { failed: _("這支影片上次處理到一半失敗了，打開後按「重試」。"), cancelled: _("這支影片上次處理到一半停止了，打開後按「重新開始」。"), processing: _("這支影片正在處理中。") }[info.project_status] || _("這支影片之前做過字幕，不用重新辨識。");
+  $("#tStartBox").hidden = trimLocked();
+  for (const id of ["#cutTools", "#trimKeys", "#tlHint"]) $(id).hidden = trimLocked();
   $("#tlEnd").textContent = ops.fmtTime(info.duration_ms);
   pvideo.src = `/api/preview/${info.id}/video?t=${TOKEN}`;
   tl.reset(info.duration_ms);
@@ -177,10 +181,19 @@ $("#cutList").onclick = (e) => {
   if (p) { trim.picked = Number(p.dataset.pick); trim.selIn = trim.selOut = null; pSeek(trim.cuts[trim.picked].start); renderTrim(); }
   if (u) setCuts(trim.cuts.filter((x0, i) => i !== Number(u.dataset.unc)));
 };
-$("#tOpenExisting").onclick = () => { const id = trim.info?.project; if (id) { leaveTrim(); openProject(id); } };
+$("#tOpenExisting").onclick = async () => {
+  const info = trim.info;
+  if (!info?.project) return;
+  // 不上字幕了（#240）：在這裡改過的剪輯帶回編輯頁
+  if (info.plain && trim.undo.length) {
+    try { await api(`/api/projects/${info.project}`, { method: "PUT", body: JSON.stringify({ rev: info.rev, cuts: trim.cuts }) }); } catch (e) { showAlert(e.message); return; }
+  }
+  leaveTrim();
+  openProject(info.project);
+};
 document.addEventListener("keydown", (e) => {
   if ($("#trim").hidden || document.querySelector("dialog[open]") || e.isComposing || e.keyCode === 229) return;
-  if (trim.info?.project && !["Space", "ArrowLeft", "ArrowRight"].includes(e.code)) return;
+  if (trimLocked() && !["Space", "ArrowLeft", "ArrowRight"].includes(e.code)) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !e.shiftKey && !isTyping(e)) { e.preventDefault(); trimUndo(); return; }
   if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return;
   if ((e.key === "Enter" || e.code === "Space") && e.target.closest?.("button, a, summary, select, input")) return;

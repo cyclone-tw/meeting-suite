@@ -30,7 +30,7 @@ class StudentsSyncUnitTest(unittest.TestCase):
     """#222：學生資料改由 A1 入口同步；不再用 root 的 GitHub 憑證 git pull。"""
 
     @unittest.skipUnless(HAS_STUDENTS_SYNC, "學生資料同步只在私人版")
-    def test_sync_unit_uses_the_scoped_key_and_no_git_credentials(self):
+    def test_sync_unit_uses_the_wiki_token_and_no_git_credentials(self):
         lines = unit_lines(DEPLOY / "meeting-scribe-students-sync.service.in")
         self.assertIn("Type=oneshot", lines)
         execs = [ln for ln in lines if ln.startswith("ExecStart=")]
@@ -38,7 +38,8 @@ class StudentsSyncUnitTest(unittest.TestCase):
         argv = shlex.split(execs[0][len("ExecStart="):])
         self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "@REPO@/deploy/wiki-students-sync.py"])
         self.assertEqual(argv[argv.index("--target") + 1], "@STUDENTS@")
-        self.assertEqual(argv[argv.index("--key") + 1], "/etc/meeting-scribe/wiki-scribe_ed25519")
+        self.assertEqual(argv[argv.index("--token-file") + 1], "/etc/meeting-scribe/wiki-mcp-token")
+        self.assertNotIn("--key", argv)
         self.assertNotIn("Environment=HOME=/root", lines)
         self.assertFalse(any("git" in ln for ln in execs))
 

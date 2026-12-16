@@ -18,7 +18,7 @@ const NATIVE_FETCH = globalThis.fetch;
 export const SONIOX_ASYNC_MODEL = "stt-async-v5";
 export const SONIOX_ASYNC_USD_PER_HOUR = 0.10;   // soniox.com/pricing（2026-10-20）
 
-// 環境變數 → 金鑰檔（~/.config/meeting-scribe/soniox.key，600）→ macOS 鑰匙圈
+// 環境變數 → 金鑰檔（~/.config/meeting-scribe/soniox.key，600）→ macOS 鑰匙圈（工作室設定頁存的，再來是舊的 soniox-api-key）
 export function resolveSonioxKey(env = process.env) {
   if (env.SONIOX_API_KEY) return env.SONIOX_API_KEY.trim();
   const file = env.CYCLONE_SONIOX_KEY_FILE || path.join(os.homedir(), ".config", "meeting-scribe", "soniox.key");
@@ -27,8 +27,11 @@ export function resolveSonioxKey(env = process.env) {
     if (key) return key;
   } catch { /* 沒有就試鑰匙圈 */ }
   if (process.platform === "darwin" && env.CYCLONE_SONIOX_NO_KEYCHAIN !== "1") {
-    const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", "soniox-api-key", "-w"], { encoding: "utf8" });
-    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    // 字幕工作室設定頁存的位置（#205）優先，再找舊的 soniox-api-key
+    for (const args of [["-s", "recording-transcriber", "-a", "soniox"], ["-s", "soniox-api-key"]]) {
+      const r = spawnSync("/usr/bin/security", ["find-generic-password", ...args, "-w"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    }
   }
   return "";
 }

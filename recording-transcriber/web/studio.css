@@ -57,6 +57,8 @@ header { position:sticky; top:0; z-index:5; height:56px; display:flex; align-ite
 #steps li.now { color:var(--fg); font-weight:600; background:var(--surface); box-shadow:0 1px 3px rgba(0,0,0,.08); }
 #steps li.now b { background:var(--accent); color:var(--on-accent); }
 #steps li.done b { background:var(--accent-soft); color:var(--accent); }
+#titleEdit { padding:4px 6px; min-height:0; flex:none; }
+#titleIn { width:min(46vw, 520px); min-height:32px; padding:4px 9px; font-size:15px; font-weight:600; }
 #saveNote { font-size:12px; color:var(--muted); white-space:nowrap; }
 #saveNote.err { color:var(--warn); font-weight:600; }
 #quitBtn, #settingsBtn { color:var(--muted); }

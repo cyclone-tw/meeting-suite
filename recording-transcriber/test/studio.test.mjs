@@ -9,11 +9,12 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import * as ops from "../lib/cue-ops.mjs";
-import { icloudStudioDir, isOffline, markAiCues, parseSrt, projectDirFor, readProject, validateCues, writeProject } from "../lib/studio-project.mjs";
+import { cleanTitle, icloudStudioDir, isOffline, markAiCues, parseSrt, projectDirFor, readProject, titleOf, validateCues, writeProject } from "../lib/studio-project.mjs";
 import { copyToDriveIsolated } from "../lib/studio-drive.mjs";
-import { createStudio, isPlain, needsCc, shortKey } from "../scripts/subtitle-studio.mjs";
+import { canSkipSubs, createStudio, isPlain, needsCc, shortKey } from "../scripts/subtitle-studio.mjs";
 import { fakeRecapFiles } from "./fake-recap-files.mjs";
 import { runSubtitle } from "../scripts/subtitle-run.mjs";
+import { cohereScript, useFakeCohere } from "./helpers/fake-cohere.mjs";
 import { addCorrection } from "../lib/corrections-sync.mjs";
 import { pickInfo } from "../lib/youtube-source.mjs";
 import { toSrt } from "../lib/subtitle-text.mjs";
@@ -199,7 +200,17 @@ test("studio refuses other hosts, cross-site origins and missing tokens", async 
   assert.equal((await s.req("GET", "/api/tools", { headers: { Host: "evil.example:80" } })).status, 403, "DNS rebinding");
   assert.equal((await s.req("GET", "/api/tools", { headers: { Origin: "https://evil.example" } })).status, 403);
   assert.equal((await s.req("GET", "/api/tools", { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
-  assert.equal((await s.req("GET", "/api/tools", { headers: { "X-Studio-Token": "wrong" } })).status, 403);
+  const old = await s.req("GET", "/api/tools", { headers: { "X-Studio-Token": "wrong" } });
+  assert.equal(old.status, 403);
+  // 同一台、帶了別次啟動的 token：還是拒絕，但說明是分頁過期、請重新整理（#232）
+  assert.equal(old.json.stale, true);
+  assert.match(old.json.error, /重新啟動過.*重新整理/);
+  // 其他拒絕不給這個說明：沒帶 token、跨站、別的主機
+  for (const headers of [{ "X-Studio-Token": "" }, { "X-Studio-Token": "wrong", Origin: "https://evil.example" }, { "X-Studio-Token": "wrong", "Sec-Fetch-Site": "cross-site" }, { "X-Studio-Token": "wrong", Host: "evil.example:80" }]) {
+    const r = await s.req("GET", "/api/tools", { headers });
+    assert.equal(r.status, 403, JSON.stringify(headers));
+    assert.deepEqual(r.json, { error: "forbidden" }, JSON.stringify(headers));
+  }
   assert.equal((await s.req("POST", "/api/open", { headers: { "X-Studio-Token": "" }, body: { video: s.video, privacy: "public" } })).status, 403);
   assert.equal(s.calls.prepare, 0);
   const page = await s.req("GET", "/", { headers: { "X-Studio-Token": "" } });
@@ -266,11 +277,14 @@ test("the old home routes are gone; tools and the per-project manage info need t
     assert.equal((await s.req("GET", p, { headers: { "X-Studio-Token": "wrong" } })).status, 403, `${p} 要 token`);
     assert.equal((await s.req("GET", p, { headers: { Origin: "https://evil.example" } })).status, 403);
   }
+  const disk = readProject(projectDirFor(s.video));
+  writeProject(projectDirFor(s.video), { ...disk, title: "冰島親子自助旅行" });
   const before = scans;
   const m = await s.req("GET", `/api/projects/${id}/manage`);
   assert.equal(m.status, 200, m.raw);
   assert.equal(scans, before, "不掃影片資料夾");
   assert.equal(m.json.id, id);
+  assert.equal(m.json.title, "冰島親子自助旅行", "視窗標題用專案標題，不用檔名（#235）");
   assert.equal(m.json.status, "ready");
   assert.equal(m.json.recent, true, "在最近清單上（可以只移出清單）");
   assert.equal(m.json.busy, false);
@@ -505,8 +519,8 @@ test("runSubtitle removes its work files and keeps content out of report.json", 
   if (mk.status !== 0) return t.skip("ffmpeg cannot make a test clip");
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
-  // 假的 mlx_whisper：寫出含學生姓名的辨識結果；假的 pi：不改任何字
-  fs.writeFileSync(path.join(bin, "mlx_whisper"), `#!/bin/sh\nwhile [ "$1" != "--output-dir" ]; do shift; done\nprintf '{"segments":[{"words":[{"word":"王小明今天","start":0,"end":0.8}]}]}' > "$2/audio.json"\n`, { mode: 0o755 });
+  // 假的本機 Cohere：寫出含學生姓名的辨識結果；假的 pi：不改任何字
+  const cohere = useFakeCohere(t, dir, cohereScript([{ start: 0, end: 800, text: "王小明今天", words: [["王小明今天", 0, 800]] }]));
   fs.writeFileSync(path.join(bin, "pi"), `#!/bin/sh\necho '{"edits":[]}'\n`, { mode: 0o755 });
   const corr = path.join(dir, "corr.json");
   fs.writeFileSync(corr, JSON.stringify({ hints: [["王曉明", "王小明"]], fixed: [] }));
@@ -520,16 +534,16 @@ test("runSubtitle removes its work files and keeps content out of report.json", 
   t.after(() => { for (const k of envKeys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
 
   const out = path.join(dir, "out");
-  const report = await runSubtitle({ video, out, privacy: "public", engine: "whisper", proofreader: "pi", terms: [] });
+  const report = await runSubtitle({ video, out, privacy: "public", engine: "cohere", proofreader: "pi", terms: [] });
   assert.deepEqual(report.corrections, { source: "local", hints: 1, fixed: 0 });
   assert.equal(report.cleanup.work_dir_left, false);
   assert.deepEqual(fs.readdirSync(out).filter((n) => n.startsWith(".")), []);
   assert.match(fs.readFileSync(path.join(out, "subtitles.srt"), "utf8"), /王小明今天/);
   assert.doesNotMatch(fs.readFileSync(path.join(out, "report.json"), "utf8"), /王/);
 
-  fs.writeFileSync(path.join(bin, "mlx_whisper"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  cohere.rewrite("#!/bin/sh\necho 'cohere-transcribe: RuntimeError: boom' >&2\nexit 3\n");
   const out2 = path.join(dir, "out2");
-  await assert.rejects(runSubtitle({ video, out: out2, privacy: "public", engine: "whisper", proofreader: "pi", terms: [] }), /mlx_whisper failed/);
+  await assert.rejects(runSubtitle({ video, out: out2, privacy: "public", engine: "cohere", proofreader: "pi", terms: [] }), /本機 Cohere 轉錄失敗：RuntimeError: boom/);
   assert.deepEqual(fs.readdirSync(out2), [], "失敗也不留暫存");
 });
 
@@ -1764,10 +1778,12 @@ function fakeGoogle({ captionFails = false, revoked = false } = {}) {
         assert.equal(createHash("sha256").update(f.get("code_verifier")).digest("base64url"), g.challenge, "PKCE 對得上");
         return Response.json({ access_token: "at1", refresh_token: "1//rt-good", expires_in: 3600, scope: "https://www.googleapis.com/auth/youtube.force-ssl" });
       }
-      if (revoked || f.get("refresh_token") !== "1//rt-good") return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (revoked || g.dead || f.get("refresh_token") !== "1//rt-good") return Response.json({ error: "invalid_grant" }, { status: 400 });
       return Response.json({ access_token: "at2", expires_in: 3600 });
     }
     if (u.href === "https://oauth2.googleapis.com/revoke") { g.revoked.push(new URLSearchParams(init.body).get("token")); return new Response(""); }
+    // g.dead：授權在 Google 那邊被取消了（#217）：用舊的 access token 回 401，換新的回 invalid_grant
+    if (g.dead) return Response.json({ error: { code: 401, message: "Invalid Credentials", errors: [{ reason: "authError" }] } }, { status: 401 });
     assert.match(auth || "", /^Bearer at[12]$/);
     if (u.pathname === "/youtube/v3/channels") return Response.json({ items: [{ id: "UC123", snippet: { title: "Cyclone 的頻道", thumbnails: { default: { url: "https://yt3.ggpht.com/a" } } } }] });
     if (u.pathname === "/youtube/v3/playlists") return Response.json({ items: [{ id: "PL1", snippet: { title: "特教研習" } }] });
@@ -1853,6 +1869,132 @@ test("YouTube settings: the client secret and channel tokens live in the keychai
   await s.req("POST", "/api/youtube/client/remove", { body: {} });
   assert.equal(secrets.m.size, 0);
   assert.equal((await s.req("GET", "/api/youtube")).json.client, null);
+});
+
+// #217：授權在 Google 那邊失效時，讀播放清單與上傳都要回「哪個頻道授權失效」（reauth），頁面才能直接說原因、給重新連結；
+// 重新連結同一個頻道，原本的預設值留著
+test("YouTube: a revoked channel answers reauth with its id when reading playlists or uploading; reconnecting keeps its defaults (#217)", async (t) => {
+  const { s, g } = await connectedStudio(t);
+  const defaults = { privacy: "unlisted", subtitles: "cc", playlistId: "PL1", categoryId: "27", language: "zh-TW", tags: "特教", madeForKids: false, notify: false };
+  assert.equal((await s.req("POST", "/api/youtube/channels/UC123", { body: { defaults } })).status, 200);
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  g.dead = true;
+  const pl = await s.req("GET", "/api/youtube/channels/UC123/playlists");
+  assert.equal(pl.status, 409);
+  assert.equal(pl.json.reauth, "UC123");
+  assert.equal(pl.json.error, "「Cyclone 的頻道」的授權失效了，請到「設定」重新連結");
+  assert.equal((await s.req("GET", "/api/youtube")).json.channels[0].connected, false);
+  const up = await s.req("POST", `/api/projects/${id}/youtube`, { body: { channel: "UC123", title: "t" } });
+  assert.equal(up.status, 409);
+  assert.equal(up.json.reauth, "UC123");
+  g.dead = false;
+  const c = await s.req("POST", "/api/youtube/connect", { body: {} });
+  const q = new URL(c.json.url).searchParams;
+  g.challenge = q.get("code_challenge");
+  assert.equal((await s.req("GET", `/?state=${q.get("state")}&code=good-code`, { headers: { "X-Studio-Token": "" } })).status, 200);
+  const y = (await s.req("GET", "/api/youtube")).json;
+  assert.deepEqual(y.channels.map((x) => [x.id, x.connected, x.defaults.privacy, x.defaults.playlistId]), [["UC123", true, "unlisted", "PL1"]], "同一個頻道原地恢復，預設值留著");
+  assert.deepEqual((await s.req("GET", "/api/youtube/channels/UC123/playlists")).json.items.map((x) => x.id), ["PL1"]);
+});
+
+// #217 頁面：真的頁面 script 跑在 vm 裡，假的 DOM 與 fetch
+async function ytPage(replies) {
+  const vm = await import("node:vm");
+  const { doc, stub, $ } = fakePage();
+  const calls = [], timers = [];
+  const fetch = async (url, opts = {}) => {
+    const key = `${opts.method || "GET"} ${url}`;
+    const r = typeof replies[key] === "function" ? replies[key]() : replies[key];
+    if (!r) return new Promise(() => {});
+    calls.push(key);
+    return { ok: (r.status || 200) < 400, status: r.status || 200, json: async () => r.json };
+  };
+  const ctx = vm.createContext({ document: doc, location: { hash: "" }, history: stub, fetch, setTimeout: (f) => { timers.push(f); return timers.length; }, clearTimeout() {},
+    setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, AbortController, URL, URLSearchParams, TextEncoder,
+    console, ResizeObserver: stub, Image: stub, navigator: stub, matchMedia: stub, getComputedStyle: stub, CSS: { escape: (x) => x },
+    ops, cutOps: await import("../lib/cuts.mjs"), shortOps: await import("../lib/shorts.mjs"), chapterOps: await import("../lib/chapters.mjs"), layoutOps: await import("../lib/studio-layout.mjs"), askOps: await import("../lib/ask-ai.mjs"), notesOps: await import("../lib/study-notes.mjs") });
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  for (const x of pageScripts().slice(1)) new vm.Script(fs.readFileSync(new URL(`../web${x.src}`, import.meta.url), "utf8"), { filename: x.src }).runInContext(ctx);
+  const run = (code) => vm.runInContext(code, ctx);
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  return { $, run, calls, timers, flush };
+}
+const ytChannelsJson = (connected) => ({ client: { ready: true, project_id: "p", client_id: "c" }, default_channel: "UCa", categories: [["27", "教育"]],
+  channels: [["UCa", "頻道甲", connected], ["UCb", "頻道乙", true]].map(([id, title, ok]) => ({ id, title, thumb: "", connected: ok,
+    defaults: { privacy: "private", subtitles: "cc", playlistId: "", categoryId: "27", language: "zh-TW", tags: [], madeForKids: false, notify: false } })) });
+
+test("upload dialog: a channel whose authorization fails says so, blocks upload and offers to reconnect (#217)", async () => {
+  const pid = "0123456789abcdef";
+  let ytJson = ytChannelsJson(true);
+  const page = await ytPage({
+    "GET /api/youtube": () => ({ json: ytJson }),
+    [`GET /api/projects/${pid}`]: { json: { id: pid, name: "影片", status: "ready", cues: [], youtube: null } },
+    "GET /api/youtube/channels/UCa/playlists": { status: 409, json: { error: "「頻道甲」的授權失效了，請到「設定」重新連結", reauth: "UCa" } },
+    "GET /api/youtube/channels/UCb/playlists": { status: 502, json: { error: "今天的 YouTube API 額度用完了" } },
+    "POST /api/youtube/connect": { json: { url: "https://accounts.google.com/o/oauth2/v2/auth?x=1" } },
+    "GET /api/asr": { json: { engines: [], default_engine: "soniox" } },
+  });
+  const { $, run, calls, flush } = page;
+  run(`state.id = "${pid}"; state.desc = ""; state.cuts = [];`);
+  await run("openYoutube()");
+  await flush();
+  assert.equal($("#ytChannel").value, "UCa", "預設頻道");
+  assert.equal($("#ytAuth").hidden, false, "授權失效要直接說出來");
+  assert.match($("#ytAuthText").textContent, /「頻道甲」的 YouTube 授權失效了/);
+  assert.equal($("#ytStart").disabled, true, "不要等按了上傳才失敗");
+  assert.match($("#ytChannel").innerHTML, /<option value="UCa" disabled>頻道甲（授權失效，到設定重新連結）/, "下拉選單同步標成失效");
+  assert.equal(run("ytSettings.channels[0].connected"), false);
+  // 換到正常的頻道：提示收起來、可以上傳；讀不到播放清單（不是授權）也說一聲
+  $("#ytChannel").value = "UCb";
+  $("#ytChannel").onchange();
+  await flush();
+  assert.equal($("#ytAuth").hidden, true);
+  assert.equal($("#ytStart").disabled, false);
+  assert.equal($("#ytPlaylistNote").hidden, false);
+  assert.match($("#ytPlaylistNote").textContent, /讀不到播放清單：今天的 YouTube API 額度用完了/);
+  // 換回失效的頻道，按「重新連結這個頻道」：關掉上傳視窗、打開設定、直接開始授權
+  $("#ytChannel").value = "UCa";
+  $("#ytChannel").onchange();
+  await flush();
+  assert.equal($("#ytStart").disabled, true);
+  ytJson = ytChannelsJson(false);
+  await $("#ytAuthFix").onclick();
+  await flush();
+  assert.ok(calls.includes("POST /api/youtube/connect"), "直接開始授權");
+  assert.equal($("#ytConnectNote").hidden, false);
+});
+
+test("settings: a channel whose authorization failed has a reconnect button, and the result says which channel came back (#217)", async () => {
+  let ytJson = ytChannelsJson(false);
+  const page = await ytPage({ "GET /api/youtube": () => ({ json: ytJson }), "GET /api/asr": { json: { engines: [], default_engine: "soniox" } },
+    "POST /api/youtube/connect": { json: { url: "https://accounts.google.com/o/oauth2/v2/auth?x=1" } } });
+  const { $, run, calls, timers, flush } = page;
+  run(`ytSettings = ${JSON.stringify(ytJson)}; renderSettings();`);
+  const html = $("#ytChannels").innerHTML;
+  assert.match(html, /<li data-ch="UCa">[\s\S]*data-act="reconnect"[\s\S]*<\/li>/, "失效的那一列有重新連結");
+  assert.doesNotMatch(html.slice(html.indexOf('data-ch="UCb"')), /data-act="reconnect"/, "正常的那一列沒有");
+  const click = async (act, cid) => {
+    const btn = { dataset: { act }, closest: (s) => (s === "[data-act]" || s === "button" ? btn : null) };
+    await $("#ytChannels").onclick({ target: { closest: (s) => (s === "[data-ch]" ? { dataset: { ch: cid } } : s === ".seg-ctl button" ? null : btn.closest(s)) } });
+    await flush();
+  };
+  await click("reconnect", "UCa");
+  assert.ok(calls.includes("POST /api/youtube/connect"));
+  assert.match($("#ytConnectNote").textContent + $("#toast").innerHTML, /頻道甲/, "提醒在 Google 選哪個頻道");
+  // 授權的是另一個頻道（新的）：說清楚，失效的那一個還是失效
+  ytJson = { ...ytChannelsJson(false), channels: [...ytChannelsJson(false).channels, { ...ytChannelsJson(false).channels[1], id: "UCc", title: "頻道丙" }] };
+  await timers.pop()();
+  await flush();
+  assert.match($("#toast").innerHTML, /「頻道甲」還是授權失效/);
+  // 再按一次，這次選對了
+  await click("reconnect", "UCa");
+  ytJson = { ...ytJson, channels: ytJson.channels.map((c) => (c.id === "UCa" ? { ...c, connected: true } : c)) };
+  await timers.pop()();
+  await flush();
+  assert.match($("#toast").innerHTML, /「頻道甲」重新連結好了/);
+  assert.doesNotMatch($("#ytChannels").innerHTML, /data-act="reconnect"/);
 });
 
 test("uploading: original video plus CC captions, added to a playlist; the record keeps the links", async (t) => {
@@ -2398,6 +2540,358 @@ test("a Drive that hangs never blocks the Studio: the save times out and says so
   const p = await s.waitFor(id, (x) => x.drive && !x.drive.pending);
   assert.match(p.drive.error, /Google Drive 超過 0 秒沒有回應|Google Drive 超過 \d+ 秒沒有回應/);
   assert.equal(started, 1);
+});
+
+// 假的 Drive（#235）：照 drive-put 的參數記下呼叫，資料夾用 id 存在記憶體
+function fakeDrivePut() {
+  const folders = new Map();   // id → { account, path, name, files: Map(name → 內容) }
+  const calls = [];
+  let n = 0, failNext = "";
+  const run = async (bin, args, opts) => {
+    const a = { files: [], replace: false, opts };
+    for (let i = 0; i < args.length; i += 1) {
+      const x = args[i];
+      if (x === "--account") a.account = args[++i];
+      else if (x === "--dest") a.dest = args[++i];
+      else if (x === "--dest-id") a.destId = args[++i];
+      else if (x === "--name") a.name = args[++i];
+      else if (x === "--replace") a.replace = true;
+      else a.files.push(x);
+    }
+    calls.push(a);
+    if (failNext) { const error = failNext; failNext = ""; return { summary: { summary: true, ok: false }, receipts: [{ name: path.basename(a.files[0]), status: "failed", error }], why: "" }; }
+    let id, folder;
+    if (a.destId) {
+      folder = folders.get(a.destId);
+      if (!folder || folder.account !== a.account) return { summary: { summary: true, ok: false, folder_missing: true, folder_id: a.destId }, receipts: [], why: "" };
+      id = a.destId;
+      if (a.name) folder.name = a.name;
+    } else {
+      id = [...folders].find(([, f]) => f.account === a.account && `${f.parent}/${f.name}` === a.dest)?.[0];
+      if (!id) { id = `Folder_${++n}_abcdefgh`; folders.set(id, { account: a.account, parent: path.dirname(a.dest), name: path.basename(a.dest), files: new Map() }); }
+      folder = folders.get(id);
+    }
+    for (const f of a.files) folder.files.set(path.basename(f), fs.readFileSync(f, "utf8"));
+    return { summary: { summary: true, ok: true, folder_id: id }, receipts: a.files.map((f) => ({ name: path.basename(f), status: "uploaded" })), why: "" };
+  };
+  return { run, calls, folders, fail: (e) => { failNext = e; } };
+}
+
+test("with studio_drive.dest and drive-put, the whole package goes to one Drive folder found by id: title changes rename it, a deleted folder is rebuilt, the video only when ticked (#235)", async (t) => {
+  const drive = fakeDrivePut();
+  const opened = [];
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+    openUrl: (u) => opened.push(u),
+  } });
+  const settled = (id) => s.waitFor(id, (x) => x.drive && !x.drive.pending && (x.drive.saved || x.drive.error));
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  let p = await s.waitFor(id, (x) => x.status === "ready");
+  assert.match((await s.req("GET", "/", { headers: { "X-Studio-Token": "" } })).raw, /<meta name="studio-features" content="[^"]*\bdrive\b/, "有 drive-put 就給頁面 drive 功能");
+  assert.equal(p.drive, null, "字幕好了不會自己存");
+  assert.equal(p.drive_options.account, "school");
+  assert.equal(p.drive_options.dest, "錄影與字幕");
+  assert.match(p.drive_options.folder, /^\d{4}-\d{2}-\d{2} \d{4} v$/);
+  assert.equal(p.drive_options.video_bytes, 16);
+  assert.deepEqual(p.drive_options.accounts.map((a) => a.label), ["學校 Drive", "個人 Drive"]);
+
+  // 第一次存：整包文字，不含影片
+  const folder = p.drive_options.folder;
+  let r = await s.req("POST", `/api/projects/${id}/drive`, { body: {} });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(drive.calls.length, 1);
+  const first = drive.calls[0];
+  assert.equal(first.account, "school");
+  assert.equal(first.replace, true, "改過再存是換掉同名檔");
+  assert.equal(first.dest, `錄影與字幕/${folder}`);
+  const names = first.files.map((f) => path.basename(f));
+  for (const f of ["subtitles.srt", "transcript.txt", "project.json"]) assert.ok(names.includes(f), `${f} 要存：${names}`);
+  assert.ok(!names.includes("v.mp4"), "沒勾不存影片");
+  assert.ok(first.opts.timeoutMs >= 120_000);
+  const [fid, stored] = [...drive.folders][0];
+  assert.match(stored.files.get("transcript.txt"), /^\[00:00:00\] /m, "逐字稿和 summary.md 的逐字稿同格式");
+  assert.equal(r.json.drive.folder_id, fid);
+  assert.equal(r.json.drive.folder, folder);
+  assert.equal(r.json.drive.where, "學校 Drive／錄影與字幕");
+  assert.equal(r.json.drive.video_saved, undefined);
+  assert.equal(r.json.drive.root, undefined);
+
+  // 打開：開 Drive 網頁上的資料夾
+  assert.equal((await s.req("POST", `/api/projects/${id}/reveal`, { body: { what: "drive" } })).status, 200);
+  assert.equal(opened.at(-1), `https://drive.google.com/drive/folders/${fid}`);
+
+  // 改標題：用 id 找回同一個資料夾並改名
+  await s.req("POST", `/api/projects/${id}/title`, { body: { title: "LPR/小組 線上會議" } });
+  p = await settled(id);
+  const renamed = drive.calls.at(-1);
+  assert.equal(renamed.destId, fid);
+  assert.equal(renamed.name, folder.replace(/ v$/, " LPR_小組 線上會議"), "標題的斜線不會變成子資料夾");
+  assert.equal(drive.folders.size, 1, "沒有另建資料夾");
+  assert.equal(drive.folders.get(fid).name, renamed.name);
+  assert.equal(p.drive.folder, renamed.name);
+
+  // Cyclone 在 Drive 上刪了資料夾：照路徑重建
+  drive.folders.clear();
+  r = await s.req("POST", `/api/projects/${id}/drive`, { body: {} });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(drive.calls.at(-2).destId, fid);
+  assert.equal(drive.calls.at(-1).dest, `錄影與字幕/${renamed.name}`);
+  assert.notEqual(r.json.drive.folder_id, fid);
+
+  // 存失敗：說原因，留著原本的資料夾
+  drive.fail("sha256 不一致");
+  r = await s.req("POST", `/api/projects/${id}/drive`, { body: {} });
+  assert.equal(r.status, 502);
+  assert.match(r.json.error, /sha256 不一致/);
+  p = (await s.req("GET", `/api/projects/${id}`)).json;
+  assert.equal(p.drive.folder, renamed.name);
+  assert.ok(p.drive.saved, "上次存成功的時間還在");
+
+  // 換個人帳號、連影片：先回 202，在背景存，另一個資料夾
+  assert.equal((await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "nope" } })).json.error, "要存的帳號不對");
+  r = await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "personal", video: true } });
+  assert.equal(r.status, 202, r.raw);
+  assert.equal(r.json.drive.pending, true);
+  p = await settled(id);
+  const withVideo = drive.calls.at(-1);
+  assert.equal(withVideo.account, "personal");
+  assert.equal(withVideo.dest, `錄影與字幕/${renamed.name}`, "另一個帳號沒有資料夾 id：照路徑建");
+  assert.ok(withVideo.files.some((f) => path.basename(f) === "v.mp4"), "勾了才存影片");
+  assert.ok(withVideo.opts.timeoutMs >= 120_000);
+  assert.equal(p.drive.account, "personal");
+  assert.ok(p.drive.video_saved);
+  assert.ok(!p.drive.files.includes("v.mp4"), "影片不列在文字檔清單");
+  assert.equal(p.drive_options.account, "personal", "下次預設用上次存的帳號");
+  assert.equal(p.drive.where, "個人 Drive／錄影與字幕");
+});
+
+test("「整理」 saves the package to Drive first and only clears once it is saved; a failed save clears nothing until told to skip it; the Craig zip goes too when ticked (#235)", async (t) => {
+  const drive = fakeDrivePut();
+  const trashed = [];
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+    async trash(f) { trashed.push(f); },
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const dir = projectDirFor(s.video);
+  const zip = path.join(s.dir, "craig-meeting.aac.zip");
+  fs.writeFileSync(zip, "zip");
+  const disk = readProject(dir);
+  disk.tracks = { zip, fill: true, names: {} };
+  writeProject(dir, disk);
+
+  const m = (await s.req("GET", `/api/projects/${id}/manage`)).json;
+  assert.match(m.drive.where, /^學校 Drive／錄影與字幕\/\d{4}-\d{2}-\d{2} \d{4} v$/);
+  assert.equal(m.drive.saved, "", "還沒存過");
+  assert.deepEqual(m.craig, { file: "craig-meeting.aac.zip", bytes: 3 });
+
+  // 存失敗：不清，說原因
+  drive.fail("沒有登入學校帳號");
+  let r = await s.req("POST", `/api/projects/${id}/clear`, { body: { trashCraig: true } });
+  assert.equal(r.status, 502);
+  assert.equal(r.json.drive_failed, true);
+  assert.match(r.json.error, /沒有存到 Drive，所以先不清：沒有登入學校帳號/);
+  assert.deepEqual(trashed, [], "什麼都沒丟");
+  assert.ok(fs.existsSync(dir));
+  assert.equal((await s.req("GET", `/api/projects/${id}`)).status, 200, "專案還在");
+
+  // 再按一次：存成功才丟資料夾，勾了的 Craig zip 一起丟
+  r = await s.req("POST", `/api/projects/${id}/clear`, { body: { trashCraig: true } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(drive.calls.at(-1).dest, `錄影與字幕/${r.json.drive.folder}`);
+  assert.equal(r.json.drive.where, "學校 Drive／錄影與字幕");
+  assert.deepEqual(trashed.map((f) => fs.realpathSync(path.dirname(f)) + path.sep + path.basename(f)), [dir, zip].map((f) => fs.realpathSync(path.dirname(f)) + path.sep + path.basename(f)));
+  assert.equal(r.json.craig_trashed, true);
+  const saved = [...drive.folders.values()][0];
+  assert.ok(saved.files.has("subtitles.srt") && saved.files.has("transcript.txt"), "存了文字檔");
+});
+
+test("「整理」 can skip the Drive save when told to, and leaves the Craig zip unless ticked (#235)", async (t) => {
+  const drive = fakeDrivePut();
+  const trashed = [];
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+    async trash(f) { trashed.push(f); },
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const dir = projectDirFor(s.video);
+  const zip = path.join(s.dir, "craig-meeting.aac.zip");
+  fs.writeFileSync(zip, "zip");
+  const disk = readProject(dir);
+  disk.tracks = { zip, fill: true, names: {} };
+  writeProject(dir, disk);
+  const r = await s.req("POST", `/api/projects/${id}/clear`, { body: { skipDrive: true } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(drive.calls.length, 0, "沒存 Drive");
+  assert.equal(r.json.drive, undefined);
+  assert.deepEqual(trashed.map((f) => path.basename(f)), [path.basename(dir)], "沒勾就不丟 Craig zip");
+});
+
+test("「整理」 edge cases: a failed save after an earlier good one still clears nothing, the Craig zip is found by recording time, only an existing .zip counts, and a zip that will not trash is only reported (#235)", async (t) => {
+  const drive = fakeDrivePut();
+  const trashed = [];
+  let craig = null, trashFails = "";
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+    findCraig: () => craig,
+    craigDirs: () => [],
+    async trash(f) { if (trashFails && path.basename(f) === trashFails) throw new Error("Finder 拒絕"); trashed.push(f); },
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const dir = projectDirFor(s.video);
+  const manage = async () => (await s.req("GET", `/api/projects/${id}/manage`)).json;
+
+  // 沒用過分軌：用錄音時間找到的 zip（craigFor）；不是 .zip 或檔案不在就不算
+  const found = path.join(s.dir, "craig-found.aac.zip");
+  fs.writeFileSync(found, "zip");
+  craig = { zip: found, file: path.basename(found), start: "", tracks: [] };
+  assert.deepEqual((await manage()).craig, { file: "craig-found.aac.zip", bytes: 3 }, "錄音時間對得上的 zip");
+  const notZip = path.join(s.dir, "craig-found.flac");
+  fs.writeFileSync(notZip, "flac");
+  craig = { zip: notZip, file: path.basename(notZip), start: "", tracks: [] };
+  assert.equal((await manage()).craig, undefined, "不是 .zip 不算");
+  craig = { zip: path.join(s.dir, "gone.zip"), file: "gone.zip", start: "", tracks: [] };
+  assert.equal((await manage()).craig, undefined, "找不到檔案不算");
+  craig = { zip: found, file: path.basename(found), start: "", tracks: [] };
+
+  // 先存成功一次，清理時這次存失敗：還是不清（failed 比 saved 新）
+  let r = await s.req("POST", `/api/projects/${id}/drive`, { body: {} });
+  assert.equal(r.status, 200, r.raw);
+  assert.ok((await manage()).drive.saved, "存過了");
+  drive.fail("網路斷了");
+  r = await s.req("POST", `/api/projects/${id}/clear`, { body: { trashCraig: true } });
+  assert.equal(r.status, 502, "上次存成功不算數，這次沒存成就不清");
+  assert.equal(r.json.drive_failed, true);
+  assert.match(r.json.error, /網路斷了/);
+  assert.deepEqual(trashed, [], "什麼都沒丟");
+  assert.ok(fs.existsSync(dir));
+
+  // 再按一次：存成了、資料夾清了；Craig zip 丟不掉只回報，不算整個失敗
+  trashFails = path.basename(found);
+  r = await s.req("POST", `/api/projects/${id}/clear`, { body: { trashCraig: true } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(r.json.craig_failed, true);
+  assert.equal(r.json.craig_trashed, undefined);
+  assert.deepEqual(trashed.map((f) => path.basename(f)), [path.basename(dir)]);
+  assert.ok(fs.existsSync(found), "zip 還在");
+});
+
+test("a failed save to the other account keeps the last good record and its folder (#235)", async (t) => {
+  const drive = fakeDrivePut();
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const dir = projectDirFor(s.video);
+  let r = await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "school" } });
+  assert.equal(r.status, 200, r.raw);
+  const good = readProject(dir).drive;
+  assert.equal(good.account, "school");
+  assert.ok(good.folder_id);
+
+  drive.fail("個人帳號沒有登入");
+  r = await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "personal" } });
+  assert.equal(r.status, 502);
+  assert.match(r.json.error, /個人帳號沒有登入/);
+  const after = readProject(dir).drive;
+  assert.equal(after.account, "school", "還是記著上次存成功的帳號");
+  assert.equal(after.folder_id, good.folder_id, "資料夾 id 沒被洗掉");
+  assert.equal(after.saved, good.saved);
+  assert.match(after.error, /個人帳號沒有登入/);
+  assert.ok(after.failed);
+
+  // 換回學校帳號再存：用原本的資料夾 id，不另建
+  r = await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "school" } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(drive.calls.at(-1).destId, good.folder_id);
+  assert.equal(drive.folders.size, 1);
+});
+
+test("without drive-put, 「整理」 works as before: no Drive step (#235)", async (t) => {
+  const trashed = [];
+  const s = await startStudio(t, { deps: { async trash(f) { trashed.push(f); } } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const m = (await s.req("GET", `/api/projects/${id}/manage`)).json;
+  assert.equal(m.drive, undefined);
+  assert.equal(m.craig, undefined, "沒有對得上的 Craig zip");
+  const r = await s.req("POST", `/api/projects/${id}/clear`, { body: { trashCraig: true } });
+  assert.equal(r.status, 200, r.raw);
+  assert.deepEqual(trashed.map((f) => path.basename(f)), [path.basename(projectDirFor(s.video))]);
+});
+
+test("Drive saves keep one folder per account, upgrade an old mount record, and the recap auto-save uses the package folder (#235 review)", async (t) => {
+  const drive = fakeDrivePut();
+  const s = await startStudio(t, { deps: {
+    videoDurationMs: () => 10_000,
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: drive.run,
+    async meetingRecap() { return { intro: "導言", full: "全文", short: "短", chapters: [] }; },
+  } });
+  const settled = (id) => s.waitFor(id, (x) => x.drive && !x.drive.pending && (x.drive.saved || x.drive.error));
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const dir = projectDirFor(s.video);
+  const disk = readProject(dir);
+  disk.drive = { root: "/Volumes/舊的", folder: "2026-12-06 2101 會議", files: ["summary.md"], saved: "2026-12-07T12:05:20.058Z" };
+  writeProject(dir, disk);
+
+  // 會後總結的自動存檔：走 drive-put，舊的掛載紀錄換成新的
+  await s.req("POST", `/api/projects/${id}/recap`);
+  let p = await settled(id);
+  assert.equal(p.drive.api, true);
+  assert.equal(drive.calls.length, 1);
+  assert.ok(drive.calls[0].dest, "舊紀錄沒有 id：照路徑建");
+  assert.ok(drive.calls[0].files.some((f) => path.basename(f) === "summary.md"));
+  const school = p.drive.folder_id;
+
+  // 換個人帳號存，再換回學校：學校的資料夾還認得，改了標題就改名
+  await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "personal" } });
+  p = (await s.req("GET", `/api/projects/${id}`)).json;
+  assert.equal(p.drive.account, "personal");
+  assert.equal(p.drive.folders.school.folder_id, school, "學校那個資料夾還記得");
+  await s.req("POST", `/api/projects/${id}/title`, { body: { title: "新標題" } });
+  await settled(id);
+  const r = await s.req("POST", `/api/projects/${id}/drive`, { body: { account: "school" } });
+  assert.equal(r.status, 200, r.raw);
+  const last = drive.calls.at(-1);
+  assert.equal(last.account, "school");
+  assert.equal(last.destId, school, "換回學校用原本的 id");
+  assert.match(last.name, / 新標題$/);
+  assert.equal([...drive.folders.values()].filter((f) => f.account === "school").length, 1, "學校沒有多一個資料夾");
+  assert.equal(r.json.drive.folders.personal.folder_id, p.drive.folder_id, "個人那個也還記得");
+
+  // 影片：回 202 和要等多久
+  const v = await s.req("POST", `/api/projects/${id}/drive`, { body: { video: true } });
+  assert.equal(v.status, 202);
+  assert.ok(v.json.wait_ms >= 120_000);
+  await settled(id);
+});
+
+test("saving the package waits for the subtitles (#235)", async (t) => {
+  const s = await startStudio(t, { hold: true, deps: {
+    driveApi: () => ({ bin: "/bin/drive-put", dest: "錄影與字幕", account: "school" }),
+    drivePut: async () => { throw new Error("不該存"); },
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  const r = await s.req("POST", `/api/projects/${id}/drive`, { body: {} });
+  assert.equal(r.status, 409);
+  s.release();
+  await s.waitFor(id, (x) => x.status === "ready");
 });
 
 test("the mind map is saved as mindmap.md and mindmap.opml like the meeting app, copied to Drive, and can be revealed (#101)", async (t) => {
@@ -3508,6 +4002,86 @@ test("no subtitles (#158): upload sends the original, never captions; with cuts 
   assert.equal(g.captions.length, 0);
 });
 
+// ---- 「不要字幕」反悔（#240）----
+test("a 'no subtitles' project can start subtitles later and keeps its cuts, title, notes and description (#240)", async (t) => {
+  const seen = { preflight: [] };
+  const s = await startStudio(t, { deps: { videoDurationMs: () => 10_000, preflight(o) { seen.preflight.push(o); } } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", noSubtitles: true } })).json.id;
+  const p0 = (await s.req("GET", `/api/projects/${id}`)).json;
+  await s.req("PUT", `/api/projects/${id}`, { body: { rev: p0.rev, cuts: [{ start: 5000, end: 6000, by: "user" }], description: "我自己打的說明" } });
+  await s.req("POST", `/api/projects/${id}/title`, { body: { title: "我的標題" } });
+  await s.req("PUT", `/api/projects/${id}/notes`, { body: { notes: [{ t_ms: 1000, text: "記一下" }] } });
+  const notes = (await s.req("GET", `/api/projects/${id}/notes`)).json.notes;
+  assert.equal(notes.length, 1);
+  // 影片庫不把它當成有字幕；預覽頁帶著剪好的段落，設定可以選
+  const row = (await s.req("GET", "/api/library")).json.folders[0].videos.find((v) => v.name === "v.mp4");
+  assert.equal(row.project.plain, true);
+  const pre = (await s.req("POST", "/api/preview", { body: { video: s.video } })).json;
+  assert.equal(pre.project, id);
+  assert.equal(pre.plain, true);
+  assert.deepEqual(pre.cuts.map((c) => [c.start, c.end]), [[5000, 6000]]);
+  // 只是打開（沒有明講要上字幕）：不會開始付費辨識
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.reopened, true);
+  assert.equal(s.calls.prepare, 0);
+  // 選項不對：擋下來，還是原本的無字幕專案
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", addSubtitles: true, noSubtitles: true } })).status, 400);
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", addSubtitles: true, cuts: [{ start: 0, end: 10_000 }] } })).status, 400, "整支都剪掉");
+  assert.equal((await s.req("GET", `/api/projects/${id}`)).json.plain, true);
+
+  const r = await s.req("POST", "/api/open", { body: { video: s.video, privacy: "student-private", addSubtitles: true, cuts: [{ start: 2000, end: 3000, by: "user" }] } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(r.json.id, id, "同一個專案");
+  const p = await s.waitFor(id, (x) => x.status === "ready" && !x.job);
+  assert.equal(s.calls.prepare, 1);
+  assert.notEqual(seen.preflight.at(-1).engine, "none", "這次要檢查辨識金鑰");
+  assert.equal(p.plain, false);
+  assert.equal(p.cues.length, 3);
+  assert.equal(p.privacy, "student-private");
+  assert.deepEqual(p.cuts.map((c) => [c.start, c.end]), [[2000, 3000]]);
+  assert.deepEqual(s.calls.prepareOpts.keep, [[0, 2000], [3000, 10_000]], "剪掉的不送辨識");
+  assert.equal(p.title, "我的標題");
+  assert.equal(p.description, "我自己打的說明", "自己打的不被 AI 寫的蓋掉");
+  assert.deepEqual((await s.req("GET", `/api/projects/${id}/notes`)).json.notes, notes);
+  // 已經有字幕了：不能再「改成上字幕」把字幕蓋掉
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", addSubtitles: true } })).status, 400);
+  assert.equal((await s.req("POST", `/api/projects/${id}/no-subtitles`)).status, 409, "有字幕的不能直接丟掉字幕");
+});
+
+test("a 'no subtitles' project can switch to the user's own subtitle file (#240)", async (t) => {
+  let used = null;
+  const s = await startStudio(t, { deps: { async prepareFromCaptions(o, { cues: c }) { used = c; return { cues: c, applied: [], description: "AI 寫的", report: {} }; } } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", noSubtitles: true } })).json.id;
+  const srt = path.join(s.dir, "mine.srt");
+  fs.writeFileSync(srt, toSrt(cues()));
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", addSubtitles: true, subtitles: srt } })).status, 200);
+  const p = await s.waitFor(id, (x) => x.status === "ready" && !x.job);
+  assert.equal(used.length, 3);
+  assert.equal(s.calls.prepare, 0, "不送辨識");
+  assert.equal(p.source.captions, "file");
+  assert.equal(p.description, "AI 寫的", "本來是空的就用寫好的");
+});
+
+test("a project that failed before getting subtitles can become 'no subtitles', then try again (#240)", async (t) => {
+  const s = await startStudio(t, { failPrepare: true });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", lang: "en" } })).json.id;
+  const failed = await s.waitFor(id, (x) => x.status === "failed" && !x.job);
+  assert.equal(failed.can_skip, true);
+  assert.equal((await s.req("POST", `/api/projects/${id}/no-subtitles`)).status, 200);
+  const p = (await s.req("GET", `/api/projects/${id}`)).json;
+  assert.equal(p.status, "ready");
+  assert.equal(p.plain, true);
+  assert.equal(p.can_skip, false);
+  assert.equal(p.foreign, false, "沒有字幕就沒有語言");
+  assert.equal(p.error, "");
+  assert.equal((await s.req("POST", `/api/projects/${id}/no-subtitles`)).status, 409, "已經是了");
+  assert.equal((await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public", addSubtitles: true } })).json.started, true, "還可以再反悔");
+  await s.waitFor(id, (x) => x.status === "failed" && !x.job);
+  // 下載與連結的專案記著來源，不能換掉
+  assert.equal(canSkipSubs({ status: "failed", source: { kind: "youtube", downloaded: true } }), false);
+  assert.equal(canSkipSubs({ status: "failed", source: { mode: "embed" } }), false);
+  assert.equal(canSkipSubs({ status: "failed", cues: cues() }), false);
+});
+
 test("the Studio page has no inline script or inline handler, so script-src can stay 'self' (#163)", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const files = ["web/studio.html", ...fs.readdirSync(path.join(root, "web", "studio")).filter((f) => f.endsWith(".js")).map((f) => `web/studio/${f}`)];
@@ -3581,6 +4155,107 @@ test("the home page still loads when codex cannot list its features, as in the D
   assert.equal(home.json.tools.proofreaders.codex, true, "指令在就算有裝（查不到功能清單要等真的跑校對才擋）");
 });
 
+// Claude API（#244）：設定頁輸入、測試、刪除 Anthropic 金鑰；專案換成 claude-api 後 Ask AI 能網路搜尋、不能查 wiki
+test("Claude API (#244): the Anthropic key is set, tested and removed in Settings and never comes back; a project on claude-api gets web search but not the wiki", async (t) => {
+  const KEY = "sk-ant-api03-FAKEKEY0123456789abcdef";
+  const asrSecrets = memorySecrets(), fetched = [], asked = [];
+  const s = await startStudio(t, { deps: {
+    asrSecrets, asrLegacy: () => "",
+    anthropicFetch: async (url, init) => {
+      fetched.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") });
+      return new Response(JSON.stringify({ type: "model", id: "claude-opus-5-5", display_name: "Opus", created_at: "2026-01-01T00:00:00Z" }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    askWiki: () => ({ url: "http://wiki.example/mcp", helper: "/bin/true" }),
+    askAgent: async (system, prompt, opts) => { asked.push(opts); return { text: "好", tools: {} }; },
+  } });
+  let v = (await s.req("GET", "/api/asr")).json;
+  assert.deepEqual(v.ai_keys, [{ id: "anthropic", label: "Anthropic（Claude API）", key: "" }]);
+  assert.equal((await s.req("POST", "/api/asr/test", { body: { engine: "anthropic" } })).status, 409, "沒有金鑰");
+  assert.equal((await s.req("POST", "/api/asr/key", { body: { engine: "anthropic", key: 'bad" key' } })).status, 400);
+  v = (await s.req("POST", "/api/asr/key", { body: { engine: "anthropic", key: KEY } })).json;
+  assert.equal(asrSecrets.m.get("anthropic"), KEY, "存進鑰匙圈（service recording-transcriber、account anthropic）");
+  assert.equal(v.ai_keys[0].key, "keychain");
+  assert.ok(!JSON.stringify(v).includes(KEY), "頁面拿不回金鑰");
+  const ok = await s.req("POST", "/api/asr/test", { body: { engine: "anthropic" } });
+  assert.equal(ok.status, 200, ok.raw);
+  assert.equal(new URL(fetched[0].url).origin, "https://api.anthropic.com");
+  assert.equal(fetched[0].auth, `Bearer ${KEY}`);
+  assert.equal((await s.req("POST", "/api/asr/default", { body: { engine: "anthropic" } })).status, 400, "不是辨識引擎");
+  v = (await s.req("POST", "/api/asr/remove", { body: { engine: "anthropic" } })).json;
+  assert.equal(asrSecrets.m.has("anthropic"), false);
+  assert.equal(v.ai_keys[0].key, "");
+
+  // 有金鑰的這台：專案換成 claude-api
+  const prev = process.env.CYCLONE_ANTHROPIC_API_KEY;
+  process.env.CYCLONE_ANTHROPIC_API_KEY = KEY;
+  t.after(() => { if (prev === undefined) delete process.env.CYCLONE_ANTHROPIC_API_KEY; else process.env.CYCLONE_ANTHROPIC_API_KEY = prev; });
+  assert.equal((await s.req("GET", "/api/tools")).json.tools.proofreaders["claude-api"], true);
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  assert.equal((await s.req("GET", `/api/projects/${id}/ask`)).json.sources.wiki, "ready", "claude 可以查 wiki");
+  const r = await s.req("POST", `/api/projects/${id}/ai`, { body: { proofreader: "claude-api" } });
+  assert.equal(r.status, 200, r.raw);
+  assert.deepEqual(r.json.sources, { agent: "claude-api", web: true, wiki: "agent" });
+  const web = await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "原文連結？", sources: ["web"] } });
+  assert.equal(web.status, 200, web.raw);
+  assert.deepEqual(asked.at(-1).sources, { web: true, wiki: null });
+  assert.equal(asked.at(-1).proofreader, "claude-api");
+  const wiki = await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "我的筆記？", sources: ["wiki"] } });
+  assert.equal(wiki.status, 409);
+  assert.match(wiki.json.error, /查 wiki 只有 Claude（訂閱）能用/);
+});
+
+// 已開的專案也能換 AI（#244）
+test("an open project can switch its AI: only known, installed ones, not while an AI is working, and not to a mainland-China route for personal data (#244)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-switch-ai-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { CYCLONE_CODEX_BIN: path.join(dir, "codex"), CYCLONE_PI_BIN: path.join(dir, "pi"), CYCLONE_CURSOR_BIN: path.join(dir, "no-cursor") };
+  for (const f of [env.CYCLONE_CODEX_BIN, env.CYCLONE_PI_BIN]) fs.writeFileSync(f, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const prev = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  t.after(() => { for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  let release;
+  t.after(() => release?.());   // 斷言失敗也要放掉等著的回答；要排在關工作室之前，測試才不會卡住
+  const s = await startStudio(t, { deps: { askAgent: () => new Promise((r) => { release = () => r({ text: "好", tools: {} }); }) } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const pdir = projectDirFor(s.video);
+  const ai = (who) => s.req("POST", `/api/projects/${id}/ai`, { body: { proofreader: who } });
+
+  let r = await ai("codex");
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(r.json.proofreader, "codex");
+  assert.equal(r.json.sources.web, false, "網路搜尋只給 claude");
+  assert.equal(readProject(pdir).proofreader, "codex", "存進專案");
+  assert.equal((await s.req("GET", `/api/projects/${id}`)).json.proofreader, "codex");
+  assert.equal((await s.req("GET", `/api/projects/${id}/ask`)).json.sources.agent, "codex", "Ask AI 跟著換");
+
+  assert.equal((await ai("nope")).status, 400, "不認得的不收");
+  r = await ai("cursor");
+  assert.equal(r.status, 409, "沒裝的不收");
+  assert.match(r.json.error, /cursor 沒有裝在這台電腦/);
+
+  // 處理中不能換：Ask AI 還在回答
+  r = await ai("claude");
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(r.json.sources.web, true);
+  const pending = s.req("POST", `/api/projects/${id}/ask`, { body: { question: "重點？" } });
+  await s.waitFor(id, () => typeof release === "function");
+  r = await ai("codex");
+  assert.equal(r.status, 409);
+  assert.match(r.json.error, /AI 正在處理這支影片/);
+  release();
+  assert.equal((await pending).status, 200);
+  assert.equal(readProject(pdir).proofreader, "claude", "沒換成");
+
+  // 含個資：不能換成可能走中國大陸雲端模型的
+  writeProject(pdir, { ...readProject(pdir), privacy: "student-private" });
+  r = await ai("pi");
+  assert.equal(r.status, 409);
+  assert.match(r.json.error, /含個資，不能交給 pi/);
+  assert.equal(readProject(pdir).proofreader, "claude");
+});
+
 // ---- Ask AI（#171）：對影片自由提問 ----
 test("Ask AI: asks with the subtitles as fenced material, keeps the chat in ask.json, history goes into the next prompt", async (t) => {
   const asked = [];
@@ -3627,6 +4302,33 @@ test("Ask AI: asks with the subtitles as fenced material, keeps the chat in ask.
   assert.deepEqual((await s.req("GET", `/api/projects/${id}/ask`)).json.messages, []);
 });
 
+test("Ask AI with cuts: subtitles, chapters and play time go out as edited times; the answer records the edit (#203)", async (t) => {
+  const asked = [];
+  const s = await startStudio(t, { description: "簡介\n\n00:00 開場\n00:13 後段", deps: {
+    askAgent: async (system, prompt) => { asked.push({ system, prompt }); return { text: "見 [00:00:02]" }; },
+  } });
+  const { id } = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json;
+  await s.waitFor(id, (x) => x.status === "ready");
+  const file = path.join(projectDirFor(s.video), "project.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), cuts: [{ start: 0, end: 1000, by: "user" }] }));
+  const r = await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "重點？", t_ms: 3100 } });
+  assert.equal(r.status, 200, r.raw);
+  const [{ system, prompt }] = asked;
+  assert.match(system, /#3 \[00:00:02\] 怎麼用/, "字幕是剪輯後時間（原片 00:00:03）");
+  assert.match(system, /\n00:12 後段\n/, "說明欄章節也換算（原片 00:13）");
+  assert.match(prompt, /目前播放時間：\[00:00:02\]/);
+  const [q, a] = r.json.messages;
+  assert.equal(q.t_ms, 3100, "提問時間照舊存原片時間（跳回去用）");
+  assert.equal(q.cuts, undefined);
+  assert.deepEqual(a.cuts, [[0, 1000]], "回答記下當時的剪輯");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(projectDirFor(s.video), "ask.json"), "utf8")).messages[1].cuts, [[0, 1000]]);
+  // 改了剪輯再問：上一則回答標成舊剪輯，提醒 AI 不要沿用
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), cuts: [] }));
+  await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "再問" } });
+  assert.match(asked[1].prompt, /你：見 \[00:00:02\]（這則回答的時間是舊版剪輯的時間/);
+  assert.match(asked[1].system, /#3 \[00:00:03\] 怎麼用/, "沒剪輯就是原片時間");
+});
+
 test("Ask AI: one question at a time, stop closes it, failures keep the chat unchanged", async (t) => {
   let release = null;
   const s = await startStudio(t, { deps: {
@@ -3662,7 +4364,7 @@ test("Ask AI: one question at a time, stop closes it, failures keep the chat unc
   assert.equal((await s.req("GET", `/api/projects/${id}/ask`)).json.messages.length, 0, "失敗不記");
 });
 
-test("Ask AI external sources: claude only, wiki needs a configured wiki CLI that is installed, sources asked and used are recorded (#192, #194)", async (t) => {
+test("Ask AI external sources: claude only, wiki needs a configured wiki MCP with credentials on this Mac, sources asked and used are recorded (#192, #194, #212)", async (t) => {
   // 「這台有沒有裝 codex」會先於「只有 claude 能用」被檢查：指到一個假檔案，結果才不看這台電腦（公開版 CI 沒裝 codex，#199）
   const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-ask-codex-"));
   t.after(() => fs.rmSync(fakeDir, { recursive: true, force: true }));
@@ -3692,23 +4394,26 @@ test("Ask AI external sources: claude only, wiki needs a configured wiki CLI tha
   assert.match(asked[1].prompt, /網路搜尋（WebSearch）/);
   assert.deepEqual(web.json.messages.slice(-2).map((m) => m.sources), [["web"], ["web"]], "提問記勾了什麼、回答記實際查了什麼");
 
-  assert.equal((await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["wiki"] } })).json.error, "還沒設定 wiki：個人設定 asr-profile.json 要填 wiki_cli");
-  wiki = { name: "notes-cli", bin: "/nope/notes-cli", missing: true };
+  assert.equal((await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["wiki"] } })).json.error, "還沒設定 wiki：個人設定 asr-profile.json 要填 wiki_mcp_url");
+  wiki = { problem: "wiki 指令工具已經退役，個人設定的 wiki_cli 不再使用：請改填 wiki_mcp_url（wiki MCP 的網址）" };
+  assert.equal((await s.req("GET", `/api/projects/${id}/ask`)).json.sources.wiki, "bad-setting", "還填著舊的 wiki_cli：顯示但不能勾，說要改設定");
+  assert.equal((await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["wiki"] } })).json.error, "wiki 的設定不能用：請檢查個人設定的 wiki_mcp_url（舊的 wiki_cli 已經不用了）");
+  wiki = { url: "https://wiki.example.com/mcp", helper: "/nope/headers.sh", missing: true };
   assert.equal((await s.req("GET", `/api/projects/${id}/ask`)).json.sources.wiki, "missing");
-  assert.equal((await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["wiki"] } })).json.error, "這台電腦找不到 wiki 查詢工具，不能查 wiki");
-  wiki = { name: "notes-cli", bin: "/x/notes-cli" };
+  assert.equal((await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["wiki"] } })).json.error, "這台電腦沒有 wiki MCP 的認證設定，不能查 wiki");
+  wiki = { url: "https://wiki.example.com/mcp", helper: "/x/headers.sh" };
   const w = await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "我的筆記怎麼說？", sources: ["wiki"] } });
   assert.equal(w.status, 200, w.raw);
-  assert.deepEqual(asked[2].opts.sources, { web: false, wiki: { bin: "/x/notes-cli" } });
+  assert.deepEqual(asked[2].opts.sources, { web: false, wiki: { url: "https://wiki.example.com/mcp", helper: "/x/headers.sh" } });
   assert.deepEqual(w.json.messages.slice(-2).map((m) => m.sources), [["wiki"], undefined], "勾了但 agent 沒查就不標");
   assert.equal(asked.length, 3, "被擋的不送 AI");
 
   const file = path.join(projectDirFor(s.video), "project.json");
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), proofreader: "codex" }));
-  assert.deepEqual((await s.req("GET", `/api/projects/${id}/ask`)).json.sources, { agent: "codex", web: false, wiki: "ready" });
+  assert.deepEqual((await s.req("GET", `/api/projects/${id}/ask`)).json.sources, { agent: "codex", web: false, wiki: "agent" });
   const r = await s.req("POST", `/api/projects/${id}/ask`, { body: { question: "q", sources: ["web"] } });
   assert.equal(r.status, 409);
-  assert.equal(r.json.error, "網路搜尋和查 wiki 只有校對 agent 是 claude 時能用（這支影片是 codex）");
+  assert.equal(r.json.error, "網路搜尋只有 Claude 或 Claude API 能用（這支影片是 codex）");
   assert.equal(asked.length, 3);
 });
 
@@ -3789,19 +4494,180 @@ test("Ask AI 的頁面：送出帶目前時間與範本、回來換成伺服器�
   $("#askWiki").checked = false;
   await run(`askSend("原文連結？")`);
   assert.deepEqual(calls.at(-1), { question: "原文連結？", sources: ["web"] });
-  run(`ask.src = { agent: "codex", web: false, wiki: "ready" }; renderAsk();`);
+  run(`ask.src = { agent: "codex", web: false, wiki: "agent" }; renderAsk();`);
   assert.equal($("#askWeb").disabled, true);
   assert.equal($("#askWeb").checked, false);
   assert.equal($("#askWiki").disabled, true);
-  assert.match($("#askWebWrap").title, /只有校對 agent 是 claude 時能用（這支影片是 codex）/);
+  assert.match($("#askWebWrap").title, /只有 Claude 或 Claude API 能用（這支影片是 codex）/);
   $("#askWeb").checked = true;
   await run(`askSend("再問")`);
   assert.deepEqual(calls.at(-1), { question: "再問" });
+  // claude-api（#244）：網路搜尋可以勾，查 wiki 不行，滑鼠移上去說原因
+  run(`ask.src = { agent: "claude-api", web: true, wiki: "agent" }; renderAsk();`);
+  assert.equal($("#askWeb").disabled, false);
+  assert.equal($("#askWiki").disabled, true);
+  assert.match($("#askWikiWrap").title, /查 wiki 只有 Claude（訂閱）能用（這支影片是 Claude API）/);
   run(`ask.src = { agent: "claude", web: true, wiki: "missing" }; renderAsk();`);
   assert.equal($("#askWiki").disabled, true);
-  assert.match($("#askWikiWrap").title, /找不到 wiki 查詢工具/);
+  assert.match($("#askWikiWrap").title, /沒有 wiki MCP 的認證設定/);
+  run(`ask.src = { agent: "claude", web: true, wiki: "bad-setting" }; renderAsk();`);
+  assert.equal($("#askWikiWrap").hidden, false);
+  assert.equal($("#askWiki").disabled, true);
+  assert.match($("#askWikiWrap").title, /wiki_mcp_url/);
   run(`ask.src = { agent: "claude", web: true, wiki: "off" }; renderAsk();`);
   assert.equal($("#askWikiWrap").hidden, true);
+});
+
+test("Ask AI 的頁面：時間顯示剪輯後時間，回答裡的時間跳回原片，改過剪輯的舊回答標出來（#203）", async () => {
+  const vm = await import("node:vm");
+  const { doc, stub, $ } = fakePage();
+  const made = [], make = doc.createElement;
+  doc.createElement = (tag) => { const e = make(tag); e.tag = tag; made.push(e); return e; };
+  doc.createDocumentFragment = () => { const kids = []; return { kids, append: (...xs) => kids.push(...xs) }; };
+  const ctx = vm.createContext({ document: doc, location: { hash: "" }, history: stub, fetch: () => new Promise(() => {}), setTimeout: () => 0, clearTimeout() {},
+    setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, AbortController, URL, URLSearchParams, TextEncoder,
+    console, ResizeObserver: stub, Image: stub, navigator: stub, matchMedia: stub, getComputedStyle: stub,
+    ops, cutOps: await import("../lib/cuts.mjs"), shortOps: await import("../lib/shorts.mjs"), chapterOps: await import("../lib/chapters.mjs"), layoutOps: await import("../lib/studio-layout.mjs"), askOps: await import("../lib/ask-ai.mjs"), notesOps: await import("../lib/study-notes.mjs") });
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  for (const x of pageScripts().slice(1)) new vm.Script(fs.readFileSync(new URL(`../web${x.src}`, import.meta.url), "utf8"), { filename: x.src }).runInContext(ctx);
+  const run = (code) => vm.runInContext(code, ctx);
+  // 2026-11-17 的會議：開頭剪掉 1:19.676
+  run(`state.id = "0123456789abcdef"; state.p = { duration_ms: 8420167 }; state.cuts = [{ start: 0, end: 79676, by: "user" }];`);
+
+  // 回答裡的時間：用那則回答記的剪輯換回原片時間
+  const linked = (text, cuts) => {
+    let frag = null;
+    made.length = 0;
+    ctx.node = { childNodes: [{ nodeType: 3, nodeValue: text, replaceWith: (f) => { frag = f; } }] };
+    ctx.cuts = cuts;
+    run(`linkTimes(node, cuts)`);
+    return frag ? frag.kids.filter((k) => typeof k === "object").map((b) => [b.textContent, Number(b.dataset.seek)]) : [];
+  };
+  assert.deepEqual(linked("見 [01:10:42]", [[0, 79676]]), [["01:10:42", 4_242_000 + 79_676]], "剪輯後 1:10:42 → 原片 1:12:01.676");
+  assert.deepEqual(linked("見 [01:12:02]", undefined), [["01:12:02", 4_322_000]], "修正前的回答沒記剪輯：當原片時間");
+  assert.deepEqual(linked("[01:57:30] [02:10:00]", [[0, 79676], [7133614, 8420167]]), [["01:57:30", 7_050_000 + 79_676]], "超過剪輯後片長（1:57:33）的不收");
+
+  // 舊剪輯的標記：記的剪輯和現在不同（或沒記、但現在有剪輯）才標
+  const badges = (m) => { made.length = 0; run(`askBubble(${JSON.stringify(m)})`); return made.filter((e) => /ask-stale/.test(e.className || "")).length; };
+  assert.equal(badges({ role: "assistant", text: "a", cuts: [[0, 79676]] }), 0);
+  assert.equal(badges({ role: "assistant", text: "a" }), 1);
+  assert.equal(badges({ role: "assistant", text: "a", cuts: [[0, 1000]] }), 1);
+  assert.equal(badges({ role: "user", text: "q" }), 0, "提問不標");
+
+  // 提問時間：存原片時間，顯示剪輯後時間
+  made.length = 0;
+  run(`askBubble({ role: "user", text: "q", t_ms: 4322606 })`);
+  const tb = made.find((e) => e.className === "ask-time");
+  assert.equal(tb.textContent, ctx.ops.fmtTime(4_242_930));
+  assert.equal(tb.dataset.seek, "4322606", "跳回去用原片時間");
+});
+
+// ---- 專案標題（#235）----
+test("a project title: user's over AI suggestion over file name, cleaned, and capped", () => {
+  assert.equal(titleOf({ name: "2026-12-08 19-39-55" }), "2026-12-08 19-39-55");
+  assert.equal(titleOf({ name: "v", youtube_suggest: { title: " AI 建議 " } }), "AI 建議");
+  assert.equal(titleOf({ name: "v", title: "我的標題", youtube_suggest: { title: "AI 建議" } }), "我的標題");
+  assert.equal(cleanTitle("  校務\n會議\t 紀錄  "), "校務 會議 紀錄", "換行、tab、連續空白收成一個");
+  assert.equal(cleanTitle("   "), "", "空的就是不設");
+  assert.equal(cleanTitle("字".repeat(100)), "字".repeat(100));
+  assert.equal(cleanTitle("字".repeat(101)), null, "最多 100 字（和 YouTube 一樣）");
+  assert.equal(cleanTitle(5), null);
+});
+
+test("editing the project title: no rev bump, used for the Drive folder, summary and handoff, cleared back to the AI name (#235)", async (t) => {
+  const drive = fs.mkdtempSync(path.join(os.tmpdir(), "rt-studio-title-"));
+  const icloud = fs.mkdtempSync(path.join(os.tmpdir(), "rt-studio-title-icloud-"));
+  t.after(() => { fs.rmSync(drive, { recursive: true, force: true }); fs.rmSync(icloud, { recursive: true, force: true }); });
+  const s = await startStudio(t, { env: { CYCLONE_STUDIO_DRIVE_DIR: drive }, deps: {
+    icloudRoot: () => icloud,   // 交接單寫到暫存資料夾，不碰這台的 iCloud
+    videoDurationMs: () => 10_000,
+    async meetingRecap() { return { intro: "導言", full: "全文", short: "短", chapters: [] }; },
+  } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  let p = await s.waitFor(id, (x) => x.status === "ready");
+  assert.equal(p.title, "v", "沒改過、也沒有 AI 建議：用檔名");
+  assert.equal(p.title_set, false);
+  const dir = projectDirFor(s.video);
+  const disk = readProject(dir);
+  disk.youtube_suggest = { title: "AI 建議的名稱", tags: [], created: new Date().toISOString() };
+  writeProject(dir, disk);
+  assert.equal((await s.req("GET", `/api/projects/${id}`)).json.title, "AI 建議的名稱", "有 AI 建議就先用它");
+
+  const url = `/api/projects/${id}/title`;
+  assert.equal((await s.req("POST", url, { body: { title: "x" }, headers: { "X-Studio-Token": "wrong" } })).status, 403, "要 token");
+  assert.equal((await s.req("GET", url)).status, 405);
+  assert.equal((await s.req("POST", url, { body: { title: 5 } })).json.error, "標題格式不對");
+  assert.equal((await s.req("POST", url, { body: { title: "長".repeat(101) } })).json.error, "標題最多 100 字");
+
+  const rev = p.rev;
+  const r = await s.req("POST", url, { body: { title: "  LPR 小組\n線上會議 " } });
+  assert.equal(r.status, 200, r.raw);
+  assert.equal(r.json.title, "LPR 小組 線上會議");
+  assert.equal(r.json.title_set, true);
+  assert.ok(r.json.title_at);
+  p = (await s.req("GET", `/api/projects/${id}`)).json;
+  assert.equal(p.rev, rev, "標題不加 rev");
+  assert.equal(p.name, "v", "檔名不變");
+  assert.equal(readProject(dir).title, "LPR 小組 線上會議");
+  const put = await s.req("PUT", `/api/projects/${id}`, { body: { rev, description: "改說明欄" } });
+  assert.equal(put.status, 200, "頁面拿原本的 rev 自動存檔，不會被標題擋下");
+  assert.equal(readProject(dir).title, "LPR 小組 線上會議", "字幕存檔不會蓋掉標題");
+  assert.equal((await s.req("GET", "/api/projects")).json.projects.find((x) => x.id === id).title, "LPR 小組 線上會議", "影片庫與 MCP 的清單也用標題");
+
+  await s.req("POST", `/api/projects/${id}/recap`);
+  p = await s.waitFor(id, (x) => x.drive && !x.drive.pending && x.drive.saved);
+  assert.match(p.drive.folder, /^\d{4}-\d{2}-\d{2} \d{4} LPR 小組 線上會議$/, "Drive 資料夾是「時間 標題」，時間照舊看檔名");
+  assert.match(fs.readFileSync(path.join(drive, p.drive.folder, "summary.md"), "utf8"), /LPR 小組 線上會議/, "會後總結的標題");
+
+  const h = await s.req("POST", `/api/projects/${id}/handoff`);
+  assert.equal(h.status, 200, h.raw);
+  assert.match(h.json.handoff.name, /LPR-小組-線上會議$/, "交接單資料夾用標題");
+  assert.match(fs.readFileSync(path.join(icloud, "Inbox", "to-wiki", h.json.handoff.name, "handoff.md"), "utf8"), /LPR 小組 線上會議/, "交接單的標題");
+
+  const cleared = await s.req("POST", url, { body: { title: "" } });
+  assert.equal(cleared.json.title, "AI 建議的名稱", "清空就回到 AI 建議的名稱");
+  assert.equal(cleared.json.title_set, false);
+  assert.equal(readProject(dir).title, undefined);
+});
+
+test("upload dialog title: the newest of the user's project title, the last upload and the AI suggestion; else the file name (#235)", async () => {
+  const pid = "0123456789abcdef";
+  let project = {};
+  const page = await ytPage({
+    "GET /api/youtube": () => ({ json: ytChannelsJson(true) }),
+    [`GET /api/projects/${pid}`]: () => ({ json: { id: pid, name: "2026-12-08 19-39-55", status: "ready", cues: [], youtube: null, ...project } }),
+    "GET /api/youtube/channels/UCa/playlists": { json: { playlists: [] } },
+    "GET /api/asr": { json: { engines: [], default_engine: "soniox" } },
+  });
+  const { $, run, flush } = page;
+  const titleFor = async (p) => {
+    project = p;
+    run(`state.id = "${pid}"; state.desc = ""; state.cuts = [];`);
+    await run("openYoutube()");
+    await flush();
+    return $("#ytTitle").value;
+  };
+  const sug = { title: "AI 建議", tags: [], created: "2026-12-09T01:00:00Z" };
+  assert.equal(await titleFor({}), "2026-12-08 19-39-55", "什麼都沒有就用檔名");
+  assert.equal(await titleFor({ title: "AI 建議", title_set: false, youtube_suggest: sug }), "AI 建議", "沒改過標題：AI 建議");
+  assert.equal(await titleFor({ title: "我改的", title_set: true, title_at: "2026-12-09T02:00:00Z", youtube_suggest: sug }), "我改的", "標題比 AI 建議新");
+  assert.equal(await titleFor({ title: "我改的", title_set: true, title_at: "2026-12-09T00:00:00Z", youtube_suggest: sug }), "AI 建議", "AI 之後又重新建議過：用比較新的");
+  assert.equal(await titleFor({ title: "我改的", title_set: true, title_at: "2026-12-09T02:00:00Z", youtube_suggest: sug,
+    youtube: { title: "上次上傳的", started: "2026-12-09T03:00:00Z", status: "done" } }), "上次上傳的", "上傳時另外改過名稱：再上傳沿用");
+});
+
+test("the title can't be edited while recognition is running, so the finished job doesn't overwrite it (#235)", async (t) => {
+  const seen = [];
+  const s = await startStudio(t, { deps: { prepareSubtitles: stoppablePrepare(seen) } });
+  const id = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(id, (x) => x.job?.kind === "prepare");
+  const r = await s.req("POST", `/api/projects/${id}/title`, { body: { title: "新標題" } });
+  assert.equal(r.status, 409);
+  assert.equal(r.json.error, "還在處理中，處理完再改標題");
+  await s.req("POST", `/api/projects/${id}/cancel`);
+  await s.waitFor(id, (x) => x.status !== "processing");
+  assert.equal((await s.req("POST", `/api/projects/${id}/title`, { body: { title: "新標題" } })).json.title, "新標題", "停下來之後就能改");
 });
 
 // ---- 學習筆記（#172）----
@@ -4240,7 +5106,7 @@ test("the library seeds the old home folders, lists trees with project marks, an
   const { id } = (await s.req("POST", "/api/open", { body: { video: path.join(movies, "課程", "第一堂.mp4"), privacy: "public" } })).json;
   await s.waitFor(id, (x) => x.status === "ready");
   const marked = (await s.req("GET", "/api/library")).json.folders[0].dirs.find((x) => x.name === "課程").videos[0];
-  assert.deepEqual(marked.project, { id, status: "ready" });
+  assert.deepEqual(marked.project, { id, title: "第一堂", plain: false, status: "ready" }, "帶標題（#235），沒改過就是檔名");
 
   // 影片沒列在樹上的專案放進「其他專案」：影片庫外面的、太深沒掃到的；樹上有的不重複列
   const outside = path.join(dir, "外面", "外面.mp4"), deep = path.join(movies, "一", "二", "三", "四", "深.mp4");
@@ -4418,6 +5284,19 @@ test("an import finishing in the background does not take over, leaving the prev
   assert.equal(run("trim.info"), null, "離開粗剪");
   assert.doesNotThrow(() => { run(`setView("processing"); setView("empty"); setView("processing")`); }, "trim.info 已清掉，換畫面不會出錯");
 
+  // 不要字幕的專案反悔（#240）：同一頁可以選、可以剪，送出時明講是要上字幕；做過字幕的照舊只能看
+  run(`trim.ac = new AbortController(); trim.info = { video: "/M/c.mp4", id: "p3", project: "dddddddddddddddd", plain: true, duration_ms: 60000 }; trim.cuts = []; home.sub.mode = "file"; home.sub.file = "/M/c.srt"; refreshStart();`);
+  assert.equal($("#startBtn").disabled, false);
+  await run(`$("#startBtn").onclick()`);
+  assert.equal(bodies.findLast((b) => b.key === "POST /api/open").body.addSubtitles, true);
+  assert.equal(bodies.find((b) => b.key === "POST /api/open").body.addSubtitles, undefined, "新影片不帶");
+  run(`trim.info = { video: "/M/c.mp4", id: "p3", project: "dddddddddddddddd", duration_ms: 60000 }; refreshStart();`);
+  assert.equal($("#startBtn").disabled, true);
+  run(`trim.info = null`);
+  // 影片庫：不要字幕的不寫「有字幕」
+  assert.match(run(`videoRow({ path: "/M/c.mp4", name: "c.mp4", size: 2e6, project: { id: "d", status: "ready", plain: true } })`), /2 MB · 不要字幕/);
+  assert.match(run(`videoRow({ path: "/M/c.mp4", name: "c.mp4", size: 2e6, project: { id: "d", status: "ready", plain: false } })`), /2 MB · 有字幕/);
+
   // 回到編輯頁：影片庫讀過就不再整份重掃，只把這支的狀態改掉
   run(`lib.view = ${JSON.stringify(libView)}; drawLib(); state.id = "aaaaaaaaaaaaaaaa"; state.p = { status: "ready" };`);
   const before = n("GET /api/library");
@@ -4491,4 +5370,71 @@ test("the Extend tab never shrinks below its own content, so the Drive row stays
   const rule = css.match(/^#extHost\s*\{([^}]*)\}/m);
   assert.ok(rule, "studio.css 有 #extHost 規則");
   assert.doesNotMatch(rule[1], /min-height\s*:\s*0\b/);
+});
+
+// ---- 轉錄服務（#205）：設定頁輸入、測試、刪除金鑰；新專案用預設引擎，辨識過的專案照舊用原本那一家 ----
+test("transcription services: keys go into the Keychain only, are never returned, and new projects use the default engine", async (t) => {
+  const asrSecrets = memorySecrets(), fetched = [];
+  const asrFetch = async (url, init) => { fetched.push([url, init.headers]); return new Response("{}", { status: 200 }); };
+  const engines = [];
+  let cohere = false;
+  const s = await startStudio(t, { deps: { asrSecrets, asrLegacy: () => "", asrFetch, cohereReady: () => cohere,
+    async prepareSubtitles(o) {
+      engines.push(o.engine);
+      fs.writeFileSync(o.asrCache, "{}");
+      return { cues: cues(), applied: [], rejected: [], description: "", chapters: [], timing: [], report: {} };
+    } } });
+  const KEY = "AIza-studio-test-KEY-0123456789";
+  let v = (await s.req("GET", "/api/asr")).json;
+  assert.equal(v.default, "soniox");
+  assert.deepEqual(v.engines.map((e) => e.id), ["soniox", "gemini", "groq", "openai", "cohere"]);
+  assert.equal(v.engines.find((e) => e.id === "gemini").key, "");
+  assert.equal((await s.req("POST", "/api/asr/key", { body: { engine: "gemini", key: 'bad" key' } })).status, 400);
+  assert.equal((await s.req("POST", "/api/asr/key", { body: { engine: "evil", key: KEY } })).status, 400);
+  const saved = await s.req("POST", "/api/asr/key", { body: { engine: "gemini", key: KEY } });
+  assert.equal(saved.status, 200);
+  assert.equal(asrSecrets.m.get("gemini"), KEY, "存進鑰匙圈（service recording-transcriber、account gemini）");
+  assert.equal(saved.json.engines.find((e) => e.id === "gemini").key, "keychain");
+  assert.ok(!saved.raw.includes(KEY) && !(await s.req("GET", "/api/asr")).raw.includes(KEY), "金鑰不回給頁面");
+  const tested = await s.req("POST", "/api/asr/test", { body: { engine: "gemini" } });
+  assert.equal(tested.status, 200);
+  assert.equal(fetched[0][0], "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe");
+  assert.equal(fetched[0][1]["x-goog-api-key"], KEY);
+  assert.equal((await s.req("POST", "/api/asr/test", { body: { engine: "groq" } })).status, 409, "沒有金鑰就不測");
+  // 先用 Soniox 辨識一支，再把預設改成 Gemini
+  const old = (await s.req("POST", "/api/open", { body: { video: s.video, privacy: "public" } })).json.id;
+  await s.waitFor(old, (p) => p.status === "ready");
+  v = (await s.req("POST", "/api/asr/default", { body: { engine: "gemini" } })).json;
+  assert.equal(v.default, "gemini");
+  assert.deepEqual((await s.req("GET", "/api/tools")).json.tools.asr, { engine: "gemini", label: "Gemini", ready: true });
+  assert.equal((await s.req("POST", `/api/projects/${old}/reprocess`)).status, 200);
+  await s.waitFor(old, (p) => p.status === "ready" && engines.length === 2);
+  assert.deepEqual(engines, ["soniox", "soniox"], "辨識過的專案重新處理照舊用原本那一家，對得上 asr.json、不重新付費");
+  const other = path.join(s.dir, "w.mp4");
+  fs.copyFileSync(s.video, other);
+  const fresh = (await s.req("POST", "/api/open", { body: { video: other, privacy: "public" } })).json.id;
+  await s.waitFor(fresh, (p) => p.status === "ready" && engines.length === 3);
+  assert.equal(engines[2], "gemini", "新專案用預設");
+  // 刪除只刪新位置的金鑰
+  v = (await s.req("POST", "/api/asr/remove", { body: { engine: "gemini" } })).json;
+  assert.equal(asrSecrets.m.has("gemini"), false);
+  assert.equal(v.engines.find((e) => e.id === "gemini").key, "");
+  assert.equal((await s.req("GET", "/api/tools")).json.tools.asr.ready, false);
+
+  // 本機 Cohere（#225）：不用金鑰；沒裝不能設成預設，裝了就能，新專案改用它
+  v = (await s.req("GET", "/api/asr")).json;
+  assert.deepEqual(v.engines.find((e) => e.id === "cohere"), { id: "cohere", label: "本機 Cohere", note: "免費、聲音不出這台，不分講者；不吃專有名詞清單", local: true, usd_per_hour: 0, price_checked: "", key: "" });
+  assert.equal((await s.req("POST", "/api/asr/default", { body: { engine: "cohere" } })).status, 409, "沒裝不能設成預設");
+  for (const act of ["key", "test", "remove"]) assert.equal((await s.req("POST", `/api/asr/${act}`, { body: { engine: "cohere", key: KEY } })).status, 400, act);
+  assert.equal(asrSecrets.m.has("cohere"), false);
+  cohere = true;
+  v = (await s.req("POST", "/api/asr/default", { body: { engine: "cohere" } })).json;
+  assert.equal(v.default, "cohere");
+  assert.equal(v.engines.find((e) => e.id === "cohere").key, "local");
+  assert.deepEqual((await s.req("GET", "/api/tools")).json.tools.asr, { engine: "cohere", label: "本機 Cohere", ready: true });
+  const third = path.join(s.dir, "x.mp4");
+  fs.copyFileSync(s.video, third);
+  const local = (await s.req("POST", "/api/open", { body: { video: third, privacy: "public" } })).json.id;
+  await s.waitFor(local, (p) => p.status === "ready" && engines.length === 4);
+  assert.equal(engines[3], "cohere");
 });

@@ -123,13 +123,15 @@ function bestLag(v, from, len, m, mSilent, lo, hi) {
 }
 
 // 回傳 { offset_ms, drift, ref_ms, corr, tail_corr }：影片時間 t 對應分軌時間 t + offset_ms + drift × (t − ref_ms)
-export function alignTracks(videoEnv, trackEnvs, { maxLagMs = 10 * 60 * 1000 } = {}) {
+// centerMs：從兩邊的開始時間推出來的位移（影片晚 Craig 35 分鐘開始錄就是 35 分鐘，#233），在它前後 maxLagMs 內找
+export function alignTracks(videoEnv, trackEnvs, { maxLagMs = 10 * 60 * 1000, centerMs = 0 } = {}) {
   const mix = mixEnvelopes(trackEnvs);
   const cv = feature(videoEnv, COARSE), cm = feature(mix, COARSE);
   const win = Math.min(cv.f.length, Math.round(WINDOW_MS / (FRAME_MS * COARSE)));
   if (win < 100) throw new Error("影片太短，沒辦法對齊");
   const maxLag = Math.round(maxLagMs / (FRAME_MS * COARSE));
-  const coarse = bestLag(cv.f, 0, win, cm.f, cm.silent, -maxLag, maxLag);
+  const center = Number.isFinite(centerMs) ? Math.round(centerMs / (FRAME_MS * COARSE)) : 0;
+  const coarse = bestLag(cv.f, 0, win, cm.f, cm.silent, center - maxLag, center + maxLag);
 
   // 頭、尾各用 10 毫秒一格細對
   const fv = feature(videoEnv, 1), fm = feature(mix, 1);
@@ -271,10 +273,12 @@ export function startFromName(name) {
   return Number.isFinite(t) ? t : null;
 }
 
-// Craig 開始錄的時間要落在「影片開始前 30 分鐘」到「影片結束」之間；有好幾個就挑開始時間最接近的
+// Craig 開始錄的時間要落在「影片開始前 CRAIG_BEFORE_MS」到「影片結束」之間；有好幾個就挑開始時間最接近的。
+// 會議中途才開始錄影很常見（#233：Craig 先錄、影片晚 35 分鐘），所以往前放寬到 4 小時；拿錯場的 zip 對齊時會被擋
+export const CRAIG_BEFORE_MS = 4 * 60 * 60_000;
 export function pickCraig(candidates, videoStart, durationMs) {
   if (!Number.isFinite(videoStart)) return null;
-  const ok = candidates.filter((c) => Number.isFinite(c.start) && c.start >= videoStart - 30 * 60_000 && c.start <= videoStart + Math.max(0, durationMs || 0));
+  const ok = candidates.filter((c) => Number.isFinite(c.start) && c.start >= videoStart - CRAIG_BEFORE_MS && c.start <= videoStart + Math.max(0, durationMs || 0));
   ok.sort((a, b) => Math.abs(a.start - videoStart) - Math.abs(b.start - videoStart));
   return ok[0] || null;
 }
